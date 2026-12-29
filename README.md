@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/banner.svg" alt="CrateDrop" width="720"></p>
+
 # CrateDrop
 
 Self-hosted file sharing with user accounts, private folders, a shared bucket and single-file public links. No cloud services.

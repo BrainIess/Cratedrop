@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+<defs><pattern id="t" width="80" height="138.56" patternUnits="userSpaceOnUse"><path d="M0 0H80M0 69.28H80M0 0 80 138.56M80 0 0 138.56" fill="none" stroke="#d97757" stroke-opacity=".16" stroke-width="1.5"/></pattern></defs>
+<rect width="1280" height="640" fill="#262624"/><rect width="1280" height="640" fill="url(#t)"/>
+<rect x="130" y="150" width="340" height="340" rx="64" fill="#30302e" stroke="#4a4944" stroke-width="3"/>
+<path d="M300 184C300 184 254 242 254 274a46 46 0 0 0 92 0C346 242 300 184 300 184Z" fill="#d97757"/>
+<g fill="none" stroke="#f0eee6" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"><path d="M200 340H400V450H200Z"/><path d="M200 340 400 450M400 340 200 450"/></g>
+<text x="535" y="320" fill="#f0eee6" font-family="Georgia, serif" font-size="128">CrateDrop</text>
+<text x="540" y="385" fill="#b0aea5" font-family="Segoe UI, Arial, sans-serif" font-size="36">Self-hosted file sharing for friends</text>
+<rect x="540" y="420" width="120" height="8" rx="4" fill="#d97757"/>
+</svg>
