@@ -161,7 +161,7 @@ async function adminPage() {
         u.status === 'pending' && btn('Reject', () => act(del('/api/users/' + u.id))),
         btn(`Limit: ${u.quota} GB`, async () => { const quota = Number(prompt('Storage limit in GB', u.quota)); if (quota > 0) await set(u, { quota }); }),
         btn(u.exe ? 'Program links: allowed' : 'Program links: blocked', () => set(u, { exe: !u.exe })),
-        btn('Reset password', async () => { const password = prompt('New password, 10 characters or more'); if (password) await set(u, { password }); })),
+        btn('Reset password', async () => { const password = prompt('New password: 10+ characters with a capital, number and symbol'); if (password) await set(u, { password }); })),
       ...u.files.map(f => fileRow(u.id, f, f.name)))),
     section('Shared bucket', ...d.shared.map(f => fileRow('shared', f, `${f.name} from ${f.owner || 'unknown'}`))),
     section('Public links', ...d.links.map(l => row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
@@ -186,6 +186,6 @@ const [, kind, id] = location.pathname.split('/');
 if (kind === 's') sharePage(id);
 else if (kind === 'f') linkPage(id);
 else if (kind === 'admin') adminPage();
-else if (kind === 'join') app.replaceChildren(form('Create your account', [['name', 'Username'], ['password', 'Password (10 or more characters)', 'password']], 'Create account',
+else if (kind === 'join') app.replaceChildren(form('Create your account', [['name', 'Username'], ['password', 'Password (10+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']], 'Create account',
   async v => { await post('/api/join/' + id, v); app.replaceChildren(h('p', { textContent: 'Account created. You can sign in at this site once it is approved.' })); }));
 else home();

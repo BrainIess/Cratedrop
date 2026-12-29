@@ -40,6 +40,8 @@ module.exports = (app, c) => {
   const hashPw = p => {
     p = String(p || '');
     if (p.length < 10 || Buffer.byteLength(p) > 72) fail(400, 'Password must be 10 to 72 characters');
+    if (!/[A-Z]/.test(p) || !/[0-9]/.test(p) || !/[^A-Za-z0-9\s]/.test(p))
+      fail(400, 'Password needs at least 1 capital letter, 1 number and 1 symbol');
     return bcrypt.hash(p, 12);
   };
 
@@ -52,6 +54,7 @@ module.exports = (app, c) => {
     limit('join|' + req.ip, 10);
     const name = String(req.body.name || '').trim();
     if (!/^[\w.-]{3,24}$/.test(name)) fail(400, 'Username: 3 to 24 letters, numbers, dots or dashes');
+    if (req.body.password !== req.body.confirm) fail(400, 'Passwords do not match');
     const pw = await hashPw(req.body.password);
     if (one('SELECT 1 AS x FROM users WHERE name=?', name)) fail(409, 'That username is taken');
     if (!run('DELETE FROM invites WHERE hash=? AND expires>?', sha(req.params.token), Date.now()).changes)
