@@ -17,16 +17,21 @@ let setPrefs;
   }
   function draw(t) {
     x.clearRect(0, 0, w, h); x.strokeStyle = x.fillStyle = THEMES[p.theme][2];
+    const lines = new Path2D(), fills = [new Path2D(), new Path2D(), new Path2D()];
     for (const q of tris) {
-      const dx = q.cx - mx, dy = q.cy - my, d = Math.hypot(dx, dy) || 1;
-      q.o += ((p.on ? Math.max(0, 1 - d / 170) : 0) - q.o) * .1;
+      const dx = q.cx - mx, dy = q.cy - my, d = dx * dx + dy * dy < 28900 ? Math.hypot(dx, dy) || 1 : 170;
+      q.o += ((p.on ? 1 - d / 170 : 0) - q.o) * .18;
+      if (q.o < .002) q.o = 0;
       const wave = !p.on ? 0 : p.style === 'wave' ? Math.sin((q.cx + q.cy) / 120 - t / 900) : p.style === 'pulse' ? Math.sin(Math.hypot(q.cx - w / 2, q.cy - h / 2) / 70 - t / 600) : 0;
       const drift = p.on && p.style === 'drift' ? Math.sin(t / 1400 + q.cx * .05 + q.cy * .03) * 5 : 0;
-      x.save(); x.translate(q.cx + dx / d * q.o * 30 + drift, q.cy + dy / d * q.o * 30 - drift); x.scale(1 - q.o * .3, 1 - q.o * .3);
-      x.beginPath(); for (const [a, b] of q.pts) x.lineTo(a - q.cx, b - q.cy); x.closePath();
-      x.globalAlpha = .1 + q.o * .5; x.stroke();
-      x.globalAlpha = Math.max(0, wave) * .07 + q.o * .12; x.fill(); x.restore();
+      const ox = q.cx + (q.o ? dx / d * q.o * 30 : 0) + drift, oy = q.cy + (q.o ? dy / d * q.o * 30 : 0) - drift, k = 1 - q.o * .3;
+      const level = q.o > .2 ? 2 : wave > .75 ? 1 : wave > .35 ? 0 : -1;
+      for (const path of level < 0 ? [lines] : [lines, fills[level]]) {
+        q.pts.forEach(([a, b], i) => path[i ? 'lineTo' : 'moveTo'](ox + (a - q.cx) * k, oy + (b - q.cy) * k)); path.closePath();
+      }
     }
+    x.globalAlpha = .13; x.stroke(lines);
+    fills.forEach((f, i) => { x.globalAlpha = [.03, .06, .14][i]; x.fill(f); });
   }
   setPrefs = next => {
     p = { theme: 'clay', style: 'wave', on: !matchMedia('(prefers-reduced-motion: reduce)').matches, ...next };
@@ -37,6 +42,7 @@ let setPrefs;
   addEventListener('resize', size);
   addEventListener('pointermove', e => { mx = e.clientX; my = e.clientY; });
   document.addEventListener('pointerleave', () => { mx = my = -999; });
+  addEventListener('pointerup', e => { if (e.pointerType === 'touch') mx = my = -999; });
   setPrefs(getPrefs()); size();
-  (function loop(t) { draw(t || 0); requestAnimationFrame(loop); })();
+  (function loop(t) { if (p.on || !loop.done) draw(t || 0); loop.done = !p.on; requestAnimationFrame(loop); })();
 })();

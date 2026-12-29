@@ -53,3 +53,7 @@ Set `PUBLIC_URL` and the `SMTP_*` values in `.env` to enable sign-up confirmatio
 - Admin upload audit log.
 
 The header's Ko-fi button supports the original author. Change or remove it in `public/app.js`.
+- Upload queue with notes, tags, search, and drag-and-drop folders. A shared folder is a zip snapshot.
+- Welcome page for signed-out visitors; admin page with search, file download, notes and storage totals.
+
+After updating: `docker compose up -d --build`, then hard-refresh the browser.

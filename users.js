@@ -25,6 +25,9 @@ module.exports = (app, c) => {
     CREATE TABLE IF NOT EXISTS audit(at INTEGER, uid INTEGER, who TEXT, name TEXT, box TEXT, size INTEGER)`);
   const log = (uid, who, name, box, size) => db.prepare('INSERT INTO audit VALUES(?,?,?,?,?,?)').run(Date.now(), uid, who, name, box, size);
   const noteOf = (box, name) => db.prepare('SELECT note FROM notes WHERE box=? AND name=?').get(String(box), name)?.note || '';
+  db.exec('CREATE TABLE IF NOT EXISTS meta(box TEXT, name TEXT, folder TEXT, tags TEXT, PRIMARY KEY(box,name))');
+  const metaOf = (box, name) => db.prepare('SELECT folder,tags FROM meta WHERE box=? AND name=?').get(String(box), name) || { folder: '', tags: '' };
+  db.exec('CREATE TABLE IF NOT EXISTS folders(box TEXT, name TEXT, PRIMARY KEY(box,name))');
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -36,7 +39,7 @@ module.exports = (app, c) => {
     prepare(box);
     const out = [];
     for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
-      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), size: (await fsp.stat(path.join(folder(box), f.name))).size });
+      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), ...metaOf(box, f.name), size: (await fsp.stat(path.join(folder(box), f.name))).size });
     return out;
   }
   const sharedList = async () => (await list('shared')).map(f => ({ ...f,
@@ -150,7 +153,8 @@ module.exports = (app, c) => {
   app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
   app.get('/api/me', async (req, res) => {
     const u = me(req);
-    res.json({ prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
+    const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
+    res.json({ folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
       links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
 
@@ -201,6 +205,7 @@ module.exports = (app, c) => {
   async function remove(box, name) {
     await fsp.rm(path.join(folder(box), name), { force: true });
     run('DELETE FROM notes WHERE box=? AND name=?', String(box), name);
+    run('DELETE FROM meta WHERE box=? AND name=?', String(box), name);
     if (box === 'shared') run('DELETE FROM shared WHERE name=?', name);
     else run('DELETE FROM links WHERE uid=? AND name=?', box, name);
   }
@@ -258,7 +263,7 @@ module.exports = (app, c) => {
     await fsp.rm(folder(uid), { recursive: true, force: true });
     const parts = path.join(folder('shared'), '.part');
     for (const p of await fsp.readdir(parts)) if (p.startsWith(uid + '-')) await fsp.rm(path.join(parts, p), { force: true });
-    run('DELETE FROM notes WHERE box=?', String(uid)); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
+    run('DELETE FROM notes WHERE box=?', String(uid)); run('DELETE FROM meta WHERE box=?', String(uid)); run('DELETE FROM folders WHERE box=?', String(uid)); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
     run("UPDATE audit SET who='deleted user', name='(removed)' WHERE uid=?", uid);
     run('UPDATE users SET email=NULL, verified=1, prefs=NULL WHERE id=?', uid);
   }
@@ -267,6 +272,43 @@ module.exports = (app, c) => {
     if (shared ? one('SELECT uid FROM shared WHERE name=?', name)?.uid !== u.id : !fs.existsSync(path.join(folder(u.id), name))) fail(403, 'Not your file');
     run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', box, name, String(req.body.note || '').slice(0, 500));
     res.json({ ok: true });
+  });
+  app.post('/api/folder', (req, res) => {
+    const u = me(req), box = req.body.box === 'shared' ? 'shared' : String(u.id), name = String(req.body.name || '').trim().slice(0, 60);
+    if (!name) fail(400, 'Enter a folder name');
+    if (!req.body.remove) run('INSERT OR IGNORE INTO folders VALUES(?,?)', box, name);
+    else if (one('SELECT 1 AS x FROM meta WHERE box=? AND folder=?', box, name)) fail(409, 'Move the files out first');
+    else run('DELETE FROM folders WHERE box=? AND name=?', box, name);
+    res.json({ ok: true });
+  });
+  app.post('/api/meta', (req, res) => {
+    const u = me(req), b = req.body, shared = b.box === 'shared', box = shared ? 'shared' : String(u.id);
+    for (const raw of [].concat(b.names || []).slice(0, 500)) {
+      const name = safeName(raw);
+      if (shared ? one('SELECT uid FROM shared WHERE name=?', name)?.uid !== u.id : !fs.existsSync(path.join(folder(u.id), name))) continue;
+      const m = metaOf(box, name);
+      const tags = b.tags === undefined ? m.tags : [...new Set(String(b.tags).toLowerCase().split(',').map(t => t.trim().slice(0, 30)).filter(Boolean))].join(',');
+      run('INSERT OR REPLACE INTO meta VALUES(?,?,?,?)', box, name, b.folder === undefined ? m.folder : String(b.folder).trim().slice(0, 60), tags);
+    }
+    res.json({ ok: true });
+  });
+  // Sharing a folder: snapshot it into one zip in My files, which then gets an ordinary public link.
+  app.post('/api/zipfolder', async (req, res) => {
+    const u = me(req), wanted = String(req.body.folder || ''), all_ = await list(u.id);
+    const picked = all_.filter(f => wanted && f.folder === wanted);
+    if (!picked.length) fail(404, 'That folder is empty');
+    if (!u.exe && picked.some(f => PROGRAM.test(f.name))) fail(403, 'This folder holds programs. Ask the admin to allow public program links.');
+    const bytes = list_ => list_.reduce((n, f) => n + f.size, 0), disk = await fsp.statfs(SHARES);
+    if (bytes(all_) + bytes(picked) > u.quota * GB || disk.bavail * disk.bsize - bytes(picked) < Number(process.env.MIN_FREE_GB || 20) * GB)
+      fail(413, 'Not enough space to zip this folder');
+    const name = safeName(`${wanted}-${Date.now()}.zip`), tmp = path.join(folder(u.id), '.part', `${u.id}-${bytes(picked)}-${name}`);
+    const zip = require('archiver')('zip', { store: true });
+    for (const f of picked) zip.file(path.join(folder(u.id), f.name), { name: f.name });
+    zip.finalize();
+    await pipeline(zip, fs.createWriteStream(tmp));
+    await fsp.rename(tmp, path.join(folder(u.id), name));
+    log(u.id, u.name, name, 'private', bytes(picked));
+    res.json({ name });
   });
   app.post('/api/prefs', (req, res) => { run('UPDATE users SET prefs=? WHERE id=?', JSON.stringify(req.body).slice(0, 200), me(req).id); res.json({ ok: true }); });
   for (const [route, kind] of [['/api/password', 'reset'], ['/api/delete-account', 'delete']])
@@ -313,6 +355,12 @@ module.exports = (app, c) => {
     res.json({ ok: true });
   });
   app.delete('/api/users/:id', admin, (req, res) => { run("DELETE FROM users WHERE id=? AND status='pending'", Number(req.params.id)); res.json({ ok: true }); });
+  const adminBox = v => v === 'shared' ? 'shared' : String(Number(v));
+  app.get('/api/admin/file', admin, (req, res) => send(res, adminBox(req.query.box), safeName(req.query.name)));
+  app.post('/api/admin/note', admin, (req, res) => {
+    run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', adminBox(req.body.box), safeName(req.body.name), String(req.body.note || '').slice(0, 500));
+    res.json({ ok: true });
+  });
   app.delete('/api/admin/file', admin, async (req, res) => {
     await remove(req.query.box === 'shared' ? 'shared' : Number(req.query.box), safeName(req.query.name)); res.json({ ok: true });
   });

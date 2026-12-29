@@ -123,23 +123,64 @@ const row = (text, ...kids) => h('div', { className: 'row' }, h('span', { textCo
 const section = (title, ...kids) => h('section', { className: 'card' }, h('h2', { textContent: title }), ...kids);
 const copy = url => btn('Copy link', async () => prompt('Copy this link', url));
 
+let view = '', waiting = [], working = false;
+const find = { me: { text: '', tag: '', folder: '' }, shared: { text: '', tag: '', folder: '' } };
+const queue = h('section', { className: 'card', hidden: true });
+const queued = h('div');
+queue.append(h('h2', { textContent: 'Uploads' }), queued, h('button', { className: 'quiet', textContent: 'Clear finished',
+  onclick: () => { for (const e of [...queued.children]) if (e.dataset.done) e.remove(); queue.hidden = !queued.children.length; } }));
+app.before(queue);
+function enqueue(box, files, folder = find[box].folder) {
+  if (!files.length) return;
+  audio ??= new AudioContext(); audio.resume();
+  for (const file of files) {
+    const slot = h('div'), memo = h('input', { placeholder: 'Add a note: what is this?', maxLength: 500 });
+    const item = { box, file, slot, memo, folder };
+    const save = () => { if (item.ok && memo.value) post('/api/note', { box, name: item.name, note: memo.value }).then(refresh).catch(e => alert(e.message)); };
+    memo.onchange = () => { if (!working) save(); else if (item.ok) save(); };
+    item.save = save;
+    item.el = h('div', { className: 'q' }, slot, memo);
+    slot.append(row(`${file.name} (queued)`, btn('Remove', async () => { waiting = waiting.filter(w => w !== item); item.el.remove(); })));
+    queued.append(item.el); waiting.push(item);
+  }
+  queue.hidden = false; work();
+}
+async function work() {
+  if (working) return;
+  working = true; uploading++;
+  while (waiting.length) {
+    const item = waiting.shift();
+    item.slot.replaceChildren();
+    item.ok = await upload('/api/up/' + item.box, item.file, item.slot);
+    item.el.dataset.done = '1';
+    // The server stores names with unsafe characters replaced.
+    item.name = item.file.name.replace(/[<>:"/\\|?*]/g, '_');
+    if (item.ok && item.folder) await post('/api/meta', { box: item.box, names: [item.name], folder: item.folder }).catch(() => {});
+    if (item.ok && item.memo.value) await post('/api/note', { box: item.box, name: item.name, note: item.memo.value }).catch(() => {});
+  }
+  working = false; uploading--; refresh();
+}
+function refresh() { if (view === 'home' && !document.activeElement?.matches('input,select')) home(); }
+
 async function home() {
   let me;
   try { me = await api('/api/me'); } catch (e) {
-    return app.replaceChildren(form('Sign in', [['name', 'Username'], ['password', 'Password', 'password']], 'Sign in',
-      async v => { await post('/api/signin', v); home(); }), btn('Forgot password?', async () => forgot()));
+    view = ''; cog.hidden = true;
+    const point = (title, text) => h('div', {}, h('b', { textContent: title }), h('p', { textContent: text }));
+    return app.replaceChildren(h('div', { className: 'landing' },
+      h('section', { className: 'card' },
+        h('h1', { textContent: 'Share big files with your own people' }),
+        h('p', { textContent: 'CrateDrop is a private, self-hosted place for friends and family to swap 3D models, mods, tools and other large files. Files live on our own server, not a commercial cloud.' }),
+        point('Your own folders', 'Upload, tag, add notes and keep things organised.'),
+        point('A shared bucket', 'Drop files where everyone with an account can grab them.'),
+        point('Download links', 'Send a file to anyone, with an optional password, expiry or download limit.')),
+      h('div', {},
+        form('Sign in', [['name', 'Username'], ['password', 'Password', 'password']], 'Sign in', async v => { await post('/api/signin', v); home(); }),
+        h('section', { className: 'card' },
+          btn('Forgot password?', async () => forgot()),
+          h('p', { textContent: 'No account yet? CrateDrop is invite only. Contact your admin for an invite link.' })))));
   }
-  const files = (box, list) => {
-    const progress = h('div'), q = f => 'name=' + encodeURIComponent(f.name);
-    return [...list.map(f => row(f.name,
-      h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${f.owner || 'unknown'}${f.checked ? '' : ', not scanned'}` : '') }),
-      f.note && h('small', { textContent: f.note }),
-      (box === 'me' || f.uid === me.id) && btn('Note', async () => { const note = prompt('What is this file?', f.note); if (note !== null) { await post('/api/note', { box, name: f.name, note }); home(); } }),
-      h('a', { className: 'btn', href: `/d/box/${box}?${q(f)}`, textContent: 'Download' }),
-      box === 'me' && btn('Share', async () => share(f.name)),
-      (box === 'me' || f.uid === me.id) && btn('Delete', async () => { if (confirm('Delete ' + f.name + '?')) { await del(`/api/up/${box}?${q(f)}`); home(); } }))),
-      dropzone(async chosen => { if (await run('/api/up/' + box, chosen, progress) && !uploading) home(); }), progress];
-  };
+  view = 'home';
   if (me.prefs) setPrefs(me.prefs);
   cog.hidden = false; cog.onclick = () => settings(me);
   const panel = h('div');
@@ -153,51 +194,137 @@ async function home() {
       }));
     panel.scrollIntoView();
   };
+  const bucket = (box, title, files, extra) => {
+    const state = find[box], rows = [], picked = new Set();
+    const folders = [...new Set([...me.folders[box], ...files.map(f => f.folder)])].filter(Boolean).sort();
+    const tags = [...new Set(files.flatMap(f => f.tags.split(',')))].filter(Boolean).sort();
+    const move = async (names, folder) => { await post('/api/meta', { box, names, folder }); home(); };
+    const ask = async (key, label, current = '') => {
+      if (!picked.size) return alert('Tick some files first');
+      const value = prompt(label, current);
+      if (value !== null) { await post('/api/meta', { box, names: [...picked], [key]: value }); home(); }
+    };
+    const fileRow = f => {
+      const mine = box === 'me' || f.uid === me.id, q = 'name=' + encodeURIComponent(f.name), own = f.tags ? f.tags.split(',') : [];
+      const tick = mine && h('input', { type: 'checkbox', ariaLabel: 'Select ' + f.name, onchange: () => tick.checked ? picked.add(f.name) : picked.delete(f.name) });
+      const el = h('div', { className: 'row file', draggable: mine,
+        ondragstart: e => e.dataTransfer.setData('text/cratedrop', JSON.stringify({ box, names: picked.has(f.name) ? [...picked] : [f.name] })) },
+        h('div', { className: 'top' }, tick, h('b', { textContent: f.name }),
+          h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${f.owner || 'unknown'}${f.checked ? '' : ', not scanned'}` : '') }),
+          f.folder && h('small', { textContent: '📁 ' + f.folder }), ...own.map(t => h('small', { className: 'tag', textContent: t }))),
+        h('div', { className: 'memo', textContent: f.note || '' }),
+        h('div', { className: 'acts' },
+          h('a', { className: 'btn', href: `/d/box/${box}?${q}`, textContent: 'Download' }),
+          mine && btn('Note', async () => { const note = prompt('What is this file?', f.note); if (note !== null) { await post('/api/note', { box, name: f.name, note }); home(); } }),
+          mine && btn('Tags', async () => { const value = prompt('Tags, separated by commas', f.tags); if (value !== null) { await post('/api/meta', { box, names: [f.name], tags: value }); home(); } }),
+          box === 'me' && btn('Share', async () => share(f.name)),
+          mine && btn('Delete', async () => { if (confirm('Delete ' + f.name + '?')) { await api(`/api/up/${box}?${q}`, { method: 'DELETE' }); home(); } })));
+      rows.push({ el, f, own, text: [f.name, f.note, f.tags, f.folder, f.owner].join(' ').toLowerCase() });
+      return el;
+    };
+    const apply = () => { for (const r of rows) r.el.hidden = !r.text.includes(state.text) || (state.tag && !r.own.includes(state.tag)) || (state.folder && r.f.folder !== state.folder); };
+    const choose = (key, label, values) => {
+      const s = h('select', { ariaLabel: label, onchange: () => { state[key] = s.value; key === 'folder' ? home() : apply(); } },
+        h('option', { value: '', textContent: label }), ...values.map(v => h('option', { textContent: v })));
+      s.value = values.includes(state[key]) ? state[key] : ''; state[key] = s.value; return s;
+    };
+    const search = h('input', { type: 'search', placeholder: 'Search', value: state.text, oninput: () => { state.text = search.value.toLowerCase(); apply(); } });
+    const selects = [choose('tag', 'All tags', tags), choose('folder', 'All folders', folders)];
+    const chip = name => h('button', { className: 'folder' + (state.folder === name ? ' on' : ''), textContent: '📁 ' + (name || 'All files'),
+      onclick: () => { state.folder = name; home(); },
+      ondragover: e => e.preventDefault(),
+      ondrop: e => {
+        e.preventDefault();
+        const data = e.dataTransfer.getData('text/cratedrop');
+        if (!data) return enqueue(box, [...e.dataTransfer.files], name);
+        const moved = JSON.parse(data);
+        if (moved.box === box) move(moved.names, name).catch(x => alert(x.message));
+      } });
+    const list = files.map(fileRow);
+    apply();
+    return h('section', { className: 'card' },
+      h('div', { className: 'head' }, h('h2', { textContent: title }), extra, search, ...selects),
+      h('div', { className: 'bar' },
+        btn('New folder', async () => { const name = prompt('Folder name'); if (name) { await post('/api/folder', { box, name }); home(); } }),
+        btn('Move to folder', () => ask('folder', 'Folder name (empty to take out)', state.folder)),
+        btn('Tag selected', () => ask('tags', 'Tags, separated by commas')),
+        box === 'me' && btn('Share folder', async () => {
+          if (!state.folder) return alert('Open a folder first');
+          const { name } = await post('/api/zipfolder', { folder: state.folder }); share(name);
+        }),
+        state.folder && !files.some(f => f.folder === state.folder) && btn('Remove folder', async () => { await post('/api/folder', { box, name: state.folder, remove: true }); state.folder = ''; home(); })),
+      folders.length && h('div', { className: 'bar' }, chip(''), ...folders.map(chip)),
+      ...list, dropzone(chosen => enqueue(box, chosen)));
+  };
   const used = me.files.reduce((n, f) => n + f.size, 0);
-  app.replaceChildren(
-    row(`${me.name}: ${size(used)} of ${me.quota} GB used`, me.mail && btn(me.email || 'Add email for resets', async () => {
-      const email = prompt('Email address', me.email || '');
-      if (email) { await post('/api/email', { email }); alert('Check your email to confirm it.'); }
-    }), btn('Sign out', async () => { await post('/api/signout'); home(); })), panel,
-    section('My files', ...files('me', me.files)),
+  app.replaceChildren(panel,
+    bucket('me', 'My files', me.files, h('small', { textContent: `${size(used)} of ${me.quota} GB used` })),
     section('My public links', ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
       copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); })))),
-    section('Shared bucket', ...files('shared', me.shared)));
+    bucket('shared', 'Shared bucket', me.shared, false));
 }
 
+let adminFind = '';
+function adminSettings() {
+  const prefs = { theme: 'clay', style: 'wave', on: true, ...getPrefs() };
+  const pick = (key, label, options) => {
+    const s = h('select', { onchange: () => { prefs[key] = key === 'on' ? s.value === 'On' : s.value; setPrefs(prefs); } }, ...options.map(o => h('option', { textContent: o })));
+    s.value = key === 'on' ? (prefs.on ? 'On' : 'Off') : prefs[key];
+    return h('label', {}, label, s);
+  };
+  app.replaceChildren(section('Background (this device)', pick('theme', 'Colour', Object.keys(THEMES)), pick('style', 'Animation style', ['wave', 'pulse', 'drift', 'still']), pick('on', 'Animation', ['On', 'Off'])),
+    section('Admin session', btn('Back to admin', adminPage, ''), btn('Sign out', async () => { await post('/api/logout'); location.reload(); })));
+}
 async function adminPage() {
   let d;
   try { d = await api('/api/admin'); } catch (e) {
     return app.replaceChildren(form('Admin sign in', [['password', 'Admin password', 'password'], ['code', 'Two-factor code (if set up)']], 'Sign in',
       async v => { await post('/api/login', v); adminPage(); }));
   }
+  cog.hidden = false; cog.onclick = adminSettings;
   const act = async p => { await p; adminPage(); };
   const set = (u, body) => act(post('/api/users/' + u.id, body));
-  const fileRow = (box, f, label) => row(label, h('small', { textContent: size(f.size) }),
-    box === 'shared' && !f.checked && btn('Mark scanned', () => act(post('/api/admin/checked', { name: f.name }))),
-    btn('Delete', async () => { if (confirm('Delete ' + f.name + '?')) await act(del(`/api/admin/file?box=${box}&name=${encodeURIComponent(f.name)}`)); }));
+  const rows = [], track = (el, ...text) => { rows.push({ el, text: text.join(' ').toLowerCase() }); return el; };
+  const apply = () => { for (const r of rows) r.el.hidden = !r.text.includes(adminFind); };
+  const total = list => size(list.reduce((n, f) => n + f.size, 0));
+  const fileRow = (box, f, owner) => {
+    const q = `box=${box}&name=${encodeURIComponent(f.name)}`;
+    return track(h('div', { className: 'row file' },
+      h('div', { className: 'top' }, h('b', { textContent: f.name }), h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${owner}${f.checked ? '' : ', not scanned'}` : '') }),
+        f.folder && h('small', { textContent: '📁 ' + f.folder }), ...(f.tags ? f.tags.split(',') : []).map(t => h('small', { className: 'tag', textContent: t }))),
+      h('div', { className: 'memo', textContent: f.note || '' }),
+      h('div', { className: 'acts' }, h('a', { className: 'btn', href: '/api/admin/file?' + q, textContent: 'Download' }),
+        btn('Note', async () => { const note = prompt('Note', f.note); if (note !== null) await act(post('/api/admin/note', { box, name: f.name, note })); }),
+        box === 'shared' && !f.checked && btn('Mark scanned', () => act(post('/api/admin/checked', { name: f.name }))),
+        btn('Delete', async () => { if (confirm('Delete ' + f.name + '?')) await act(del('/api/admin/file?' + q)); }))),
+      f.name, f.note, f.tags, f.folder, owner);
+  };
   const invite = h('p');
+  const search = h('input', { type: 'search', placeholder: 'Search files, notes, tags, people', value: adminFind, oninput: () => { adminFind = search.value.toLowerCase(); apply(); } });
+  const pending = d.users.filter(u => u.status === 'pending').length;
+  const all = [...d.shared, ...d.users.flatMap(u => u.files)];
   app.replaceChildren(
-    section('Invite someone', btn('Create invite link', async () => {
-      const url = (d.base || location.origin) + '/join/' + (await post('/api/invites')).token;
-      invite.textContent = url;
-      prompt('Single use, expires in 7 days', url);
-    }, ''), invite),
+    section('Admin', h('small', { textContent: `${d.users.length} accounts, ${pending} waiting for approval, ${total(all)} stored` }),
+      btn('Create invite link', async () => {
+        const url = (d.base || location.origin) + '/join/' + (await post('/api/invites')).token;
+        invite.textContent = url; prompt('Single use, expires in 7 days', url);
+      }, ''), invite, h('div', { className: 'bar' }, search)),
     ...d.users.map(u => section(`${u.name} (${u.status})`,
-      u.email && h('small', { textContent: u.email + (u.verified ? '' : ', not confirmed') }),
-      h('div', { className: 'row' },
+      h('small', { textContent: `${total(u.files)} of ${u.quota} GB used` + (u.email ? `, ${u.email}${u.verified ? '' : ' (not confirmed)'}` : '') }),
+      h('div', { className: 'bar' },
         btn(u.status === 'active' ? 'Disable' : 'Approve', () => set(u, { status: u.status === 'active' ? 'disabled' : 'active' }), ''),
         u.status === 'pending' && btn('Reject', () => act(del('/api/users/' + u.id))),
         btn(`Limit: ${u.quota} GB`, async () => { const quota = Number(prompt('Storage limit in GB', u.quota)); if (quota > 0) await set(u, { quota }); }),
         btn(u.exe ? 'Program links: allowed' : 'Program links: blocked', () => set(u, { exe: !u.exe })),
         btn('Reset password', async () => { const password = prompt('New password: 10+ characters with a capital, number and symbol'); if (password) await set(u, { password }); })),
-      ...u.files.map(f => fileRow(u.id, f, f.name)))),
-    section('Shared bucket', ...d.shared.map(f => fileRow('shared', f, `${f.name} from ${f.owner || 'unknown'}`))),
-    section('Public links', ...d.links.map(l => row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
-      btn('Revoke', () => act(del('/api/admin/link/' + l.id)))))),
-    section('Upload audit log', ...d.audit.map(x => row(`${x.who}: ${x.name}`, h('small', { textContent: `${x.box}, ${size(x.size)}, ${new Date(x.at).toLocaleString()}` })))),
+      ...u.files.map(f => fileRow(u.id, f, u.name)))),
+    section('Shared bucket', h('small', { textContent: total(d.shared) + ' used' }), ...d.shared.map(f => fileRow('shared', f, f.owner || 'unknown'))),
+    section('Public links', ...d.links.map(l => track(row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
+      btn('Revoke', () => act(del('/api/admin/link/' + l.id)))), l.name, l.owner))),
+    section('Upload audit log', ...d.audit.map(x => track(row(`${x.who}: ${x.name}`, h('small', { textContent: `${x.box}, ${size(x.size)}, ${new Date(x.at).toLocaleString()}` })), x.who, x.name, x.box))),
     section('Version 1 shares', ...d.old.map(s => row(s.title, copy((d.base || location.origin) + '/s/' + s.id),
       btn('Delete', async () => { if (confirm('Delete this share and its files?')) await act(del('/api/shares/' + s.id)); })))));
+  apply();
 }
 
 async function linkPage(id) {
@@ -217,11 +344,12 @@ const [, kind, id] = location.pathname.split('/');
 const cog = h('button', { textContent: '⚙', title: 'Account settings', className: 'quiet', hidden: true });
 const mute = h('button', { className: 'quiet', textContent: muted ? 'Sound off' : 'Sound on', onclick: () => {
   muted = !muted; localStorage.setItem('cd_muted', muted ? '1' : '0'); mute.textContent = muted ? 'Sound off' : 'Sound on'; } });
-document.querySelector('header').append(h('a', { className: 'btn home', textContent: '⌂ Home', href: kind === 'admin' ? '/admin' : '/' }), mute, cog,
+document.querySelector('header').append(h('a', { className: 'btn home', textContent: 'Home', href: kind === 'admin' ? '/admin' : '/' }), cog,
   h('a', { className: 'btn', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' }));
 
 function settings(me) {
   const sent = () => alert('Check your email for the link.');
+  view = 'settings';
   const prefs = { theme: 'clay', style: 'wave', on: true, ...getPrefs() };
   const pick = (key, label, options) => {
     const s = h('select', { onchange: async () => { prefs[key] = key === 'on' ? s.value === 'On' : s.value; setPrefs(prefs); await post('/api/prefs', prefs); } },
@@ -233,6 +361,9 @@ function settings(me) {
     section('Background', pick('theme', 'Colour', Object.keys(THEMES)), pick('style', 'Animation style', ['wave', 'pulse', 'drift', 'still']), pick('on', 'Animation', ['On', 'Off'])),
     form(me.email ? 'Change email: ' + me.email : 'Add email', [['email', 'New email', 'email'], ['password', 'Current password', 'password']], 'Send confirmation',
       async v => { await post('/api/email', v); sent(); }),
+    section('Sound', mute),
+    section('Signed in as ' + me.name,
+      btn('Sign out', async () => { await post('/api/signout'); location.reload(); })),
     section('Account',
       btn('Change password (20+ characters)', async () => { await post('/api/password'); sent(); }),
       btn('Download my data', async () => { if (confirm('Download a zip of your account details and files?')) location.href = '/api/export'; }),
