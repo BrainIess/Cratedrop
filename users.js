@@ -13,6 +13,13 @@ module.exports = (app, c) => {
   CREATE TABLE IF NOT EXISTS shared(name TEXT PRIMARY KEY, uid INTEGER, checked INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY, uid INTEGER, name TEXT, sha TEXT, pw TEXT,
     expires INTEGER, max INTEGER, downloads INTEGER DEFAULT 0)`);
+  for (const col of ['email TEXT', 'verified INTEGER DEFAULT 1'])
+    try { db.exec('ALTER TABLE users ADD ' + col); } catch {} // already added
+  db.exec('CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, uid INTEGER, kind TEXT, email TEXT, expires INTEGER)');
+  const E = process.env, base = (E.PUBLIC_URL || '').replace(/\/+$/, '');
+  const port = Number(E.SMTP_PORT || 587);
+  const mailer = E.SMTP_HOST && base && require('nodemailer').createTransport({ host: E.SMTP_HOST, port,
+    secure: port === 465, requireTLS: true, auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -45,6 +52,62 @@ module.exports = (app, c) => {
     return bcrypt.hash(p, 12);
   };
 
+  // Emailed links are random, stored hashed, single use and short lived. They are built from PUBLIC_URL only.
+  function sendLink(uid, kind, email) {
+    const token = random(), reset = kind === 'reset';
+    run('DELETE FROM tokens WHERE (uid=? AND kind=?) OR expires<?', uid, kind, Date.now());
+    run('INSERT INTO tokens VALUES(?,?,?,?,?)', sha(token), uid, kind, email, Date.now() + (reset ? 1 : 24) * 36e5);
+    mailer.sendMail({ from: E.MAIL_FROM || E.SMTP_USER, to: email,
+      subject: reset ? 'CrateDrop password reset' : 'Confirm your CrateDrop email',
+      text: `${base}/${kind}/${token}\n\nThis link works once and expires in ${reset ? '1 hour' : '24 hours'}. If you did not ask for it, ignore this email.` })
+      .catch(err => console.error('Email failed:', err.message));
+  }
+  const cleanEmail = v => {
+    const email = String(v || '').trim().toLowerCase();
+    if (email.length > 200 || !/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(email)) fail(400, 'Enter a valid email address');
+    return email;
+  };
+  const taken = (email, uid = 0) => one('SELECT 1 AS x FROM users WHERE email=? AND id<>?', email, uid) && fail(409, 'That email is already in use');
+  const take = (token, kind) => {
+    const t = one('SELECT * FROM tokens WHERE hash=? AND kind=? AND expires>?', sha(String(token)), kind, Date.now());
+    if (!t) fail(410, 'This link has been used or has expired');
+    return t;
+  };
+  app.get('/api/config', (req, res) => res.json({ mail: !!mailer }));
+  app.post('/api/forgot', (req, res) => {
+    limit('forgot|' + req.ip, 5);
+    const email = cleanEmail(req.body.email);
+    limit('forgot|' + email, 3);
+    const u = mailer && one("SELECT id FROM users WHERE email=? AND verified=1 AND status<>'disabled'", email);
+    if (u) sendLink(u.id, 'reset', email);
+    res.json({ ok: true }); // same answer whether or not the address exists
+  });
+  app.post('/api/reset/:token', async (req, res) => {
+    limit('reset|' + req.ip, 10);
+    if (req.body.password !== req.body.confirm) fail(400, 'Passwords do not match');
+    const pw = await hashPw(req.body.password), t = take(req.params.token, 'reset');
+    run('UPDATE users SET pw=? WHERE id=?', pw, t.uid);
+    run('DELETE FROM tokens WHERE uid=?', t.uid);
+    res.json({ ok: true });
+  });
+  app.post('/api/confirm/:token', (req, res) => {
+    limit('confirm|' + req.ip, 10);
+    const t = take(req.params.token, 'confirm');
+    taken(t.email, t.uid);
+    run('UPDATE users SET email=?, verified=1 WHERE id=?', t.email, t.uid);
+    run('DELETE FROM tokens WHERE uid=?', t.uid);
+    res.json({ ok: true });
+  });
+  app.post('/api/email', (req, res) => {
+    const u = me(req);
+    limit('email|' + u.id, 3);
+    if (!mailer) fail(400, 'Email is not set up');
+    const email = cleanEmail(req.body.email);
+    taken(email, u.id);
+    sendLink(u.id, 'confirm', email); // saved only once confirmed
+    res.json({ ok: true });
+  });
+
   app.post('/api/invites', admin, (req, res) => {
     const token = random();
     run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
@@ -57,9 +120,12 @@ module.exports = (app, c) => {
     if (req.body.password !== req.body.confirm) fail(400, 'Passwords do not match');
     const pw = await hashPw(req.body.password);
     if (one('SELECT 1 AS x FROM users WHERE name=?', name)) fail(409, 'That username is taken');
+    const email = mailer ? cleanEmail(req.body.email) : null;
+    if (email) taken(email);
     if (!run('DELETE FROM invites WHERE hash=? AND expires>?', sha(req.params.token), Date.now()).changes)
       fail(410, 'This invite has been used or has expired');
-    run('INSERT INTO users(name,pw) VALUES(?,?)', name, pw);
+    const added = run('INSERT INTO users(name,pw,email,verified) VALUES(?,?,?,?)', name, pw, email, email ? 0 : 1);
+    if (email) sendLink(Number(added.lastInsertRowid), 'confirm', email);
     res.json({ ok: true });
   });
   const dummy = bcrypt.hashSync(random(), 12);
@@ -68,6 +134,7 @@ module.exports = (app, c) => {
     limit(`in|${req.ip}`, 20); limit(`in|${req.ip}|${name.toLowerCase()}`, 6);
     const u = one('SELECT * FROM users WHERE name=?', name);
     if (!await bcrypt.compare(String(req.body.password || ''), u?.pw || dummy) || !u) fail(401, 'Wrong username or password');
+    if (!u.verified && mailer) { sendLink(u.id, 'confirm', u.email); fail(403, 'Confirm your email first. We have sent a new link.'); }
     if (u.status !== 'active') fail(403, u.status === 'pending' ? 'Waiting for approval' : 'Account disabled');
     grant(req, res, 'cd_user', scope(u));
     res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
@@ -76,7 +143,7 @@ module.exports = (app, c) => {
   app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
   app.get('/api/me', async (req, res) => {
     const u = me(req);
-    res.json({ id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
+    res.json({ email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
       links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
 
@@ -173,7 +240,7 @@ module.exports = (app, c) => {
   });
 
   app.get('/api/admin', admin, async (req, res) => {
-    const users = all('SELECT id,name,status,quota,exe FROM users ORDER BY status DESC, name');
+    const users = all('SELECT id,name,status,quota,exe,email,verified FROM users ORDER BY status DESC, name');
     for (const u of users) u.files = await list(u.id);
     res.json({ base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
       links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
@@ -181,6 +248,8 @@ module.exports = (app, c) => {
   });
   app.post('/api/users/:id', admin, async (req, res) => {
     const id = Number(req.params.id), b = req.body;
+    if (b.status === 'active' && one('SELECT verified FROM users WHERE id=?', id)?.verified === 0) fail(400, 'They have not confirmed their email yet');
+    if (b.password) run('DELETE FROM tokens WHERE uid=?', id);
     if (['active', 'disabled'].includes(b.status)) run('UPDATE users SET status=? WHERE id=?', b.status, id);
     if (b.status === 'disabled') run('DELETE FROM links WHERE uid=?', id);
     if (b.quota > 0) run('UPDATE users SET quota=? WHERE id=?', Number(b.quota), id);
@@ -195,5 +264,5 @@ module.exports = (app, c) => {
   app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
   app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });
 
-  app.get(['/admin', '/join/:id', '/f/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+  app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 };

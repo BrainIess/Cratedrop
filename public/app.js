@@ -106,7 +106,7 @@ async function home() {
   let me;
   try { me = await api('/api/me'); } catch (e) {
     return app.replaceChildren(form('Sign in', [['name', 'Username'], ['password', 'Password', 'password']], 'Sign in',
-      async v => { await post('/api/signin', v); home(); }));
+      async v => { await post('/api/signin', v); home(); }), btn('Forgot password?', async () => forgot()));
   }
   const files = (box, list) => {
     const progress = h('div'), q = f => 'name=' + encodeURIComponent(f.name);
@@ -130,7 +130,10 @@ async function home() {
   };
   const used = me.files.reduce((n, f) => n + f.size, 0);
   app.replaceChildren(
-    row(`${me.name}: ${size(used)} of ${me.quota} GB used`, btn('Sign out', async () => { await post('/api/signout'); home(); })), panel,
+    row(`${me.name}: ${size(used)} of ${me.quota} GB used`, me.mail && btn(me.email || 'Add email for resets', async () => {
+      const email = prompt('Email address', me.email || '');
+      if (email) { await post('/api/email', { email }); alert('Check your email to confirm it.'); }
+    }), btn('Sign out', async () => { await post('/api/signout'); home(); })), panel,
     section('My files', ...files('me', me.files)),
     section('My public links', ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
       copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); })))),
@@ -156,6 +159,7 @@ async function adminPage() {
       prompt('Single use, expires in 7 days', url);
     }, ''), invite),
     ...d.users.map(u => section(`${u.name} (${u.status})`,
+      u.email && h('small', { textContent: u.email + (u.verified ? '' : ', not confirmed') }),
       h('div', { className: 'row' },
         btn(u.status === 'active' ? 'Disable' : 'Approve', () => set(u, { status: u.status === 'active' ? 'disabled' : 'active' }), ''),
         u.status === 'pending' && btn('Reject', () => act(del('/api/users/' + u.id))),
@@ -186,6 +190,20 @@ const [, kind, id] = location.pathname.split('/');
 if (kind === 's') sharePage(id);
 else if (kind === 'f') linkPage(id);
 else if (kind === 'admin') adminPage();
-else if (kind === 'join') app.replaceChildren(form('Create your account', [['name', 'Username'], ['password', 'Password (10+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']], 'Create account',
-  async v => { await post('/api/join/' + id, v); app.replaceChildren(h('p', { textContent: 'Account created. You can sign in at this site once it is approved.' })); }));
+else if (kind === 'join') joinPage();
+else if (kind === 'reset') app.replaceChildren(form('Choose a new password', [['password', 'New password (10+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']], 'Save password',
+  async v => { await post('/api/reset/' + id, v); done('Password changed. You can now sign in.'); }));
+else if (kind === 'confirm') app.replaceChildren(form('Confirm your email', [], 'Confirm',
+  async () => { await post('/api/confirm/' + id); done('Email confirmed. You can sign in once your account is approved.'); }));
 else home();
+
+function done(text) { app.replaceChildren(h('p', { textContent: text }), h('a', { href: '/', textContent: 'Go to sign in' })); }
+function forgot() {
+  app.replaceChildren(form('Reset your password', [['email', 'Your email address', 'email']], 'Send reset link',
+    async v => { await post('/api/forgot', v); done('If that address is on an account, a reset link is on its way.'); }));
+}
+async function joinPage() {
+  const { mail } = await api('/api/config');
+  app.replaceChildren(form('Create your account', [['name', 'Username'], mail && ['email', 'Email', 'email'], ['password', 'Password (10+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']].filter(Boolean), 'Create account',
+    async v => { await post('/api/join/' + id, v); done(mail ? 'Check your email to confirm your address. The account then needs approval.' : 'Account created. You can sign in once it is approved.'); }));
+}
