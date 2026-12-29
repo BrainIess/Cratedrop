@@ -20,6 +20,11 @@ module.exports = (app, c) => {
   const port = Number(E.SMTP_PORT || 587);
   const mailer = E.SMTP_HOST && base && require('nodemailer').createTransport({ host: E.SMTP_HOST, port,
     secure: port === 465, requireTLS: true, auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
+  try { db.exec('ALTER TABLE users ADD prefs TEXT'); } catch {}
+  db.exec(`CREATE TABLE IF NOT EXISTS notes(box TEXT, name TEXT, note TEXT, PRIMARY KEY(box,name));
+    CREATE TABLE IF NOT EXISTS audit(at INTEGER, uid INTEGER, who TEXT, name TEXT, box TEXT, size INTEGER)`);
+  const log = (uid, who, name, box, size) => db.prepare('INSERT INTO audit VALUES(?,?,?,?,?,?)').run(Date.now(), uid, who, name, box, size);
+  const noteOf = (box, name) => db.prepare('SELECT note FROM notes WHERE box=? AND name=?').get(String(box), name)?.note || '';
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -31,7 +36,7 @@ module.exports = (app, c) => {
     prepare(box);
     const out = [];
     for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
-      if (f.isFile()) out.push({ name: f.name, size: (await fsp.stat(path.join(folder(box), f.name))).size });
+      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), size: (await fsp.stat(path.join(folder(box), f.name))).size });
     return out;
   }
   const sharedList = async () => (await list('shared')).map(f => ({ ...f,
@@ -56,10 +61,10 @@ module.exports = (app, c) => {
   function sendLink(uid, kind, email) {
     const token = random(), reset = kind === 'reset';
     run('DELETE FROM tokens WHERE (uid=? AND kind=?) OR expires<?', uid, kind, Date.now());
-    run('INSERT INTO tokens VALUES(?,?,?,?,?)', sha(token), uid, kind, email, Date.now() + (reset ? 1 : 24) * 36e5);
+    run('INSERT INTO tokens VALUES(?,?,?,?,?)', sha(token), uid, kind, email, Date.now() + (kind === 'confirm' ? 24 : 1) * 36e5);
     mailer.sendMail({ from: E.MAIL_FROM || E.SMTP_USER, to: email,
-      subject: reset ? 'CrateDrop password reset' : 'Confirm your CrateDrop email',
-      text: `${base}/${kind}/${token}\n\nThis link works once and expires in ${reset ? '1 hour' : '24 hours'}. If you did not ask for it, ignore this email.` })
+      subject: 'CrateDrop: ' + { reset: 'set a new password', confirm: 'confirm your email', delete: 'confirm account deletion' }[kind],
+      text: `${base}/${kind}/${token}\n\nThis link works once and expires in ${kind === 'confirm' ? '24 hours' : '1 hour'}. If you did not ask for it, ignore this email.` })
       .catch(err => console.error('Email failed:', err.message));
   }
   const cleanEmail = v => {
@@ -85,6 +90,7 @@ module.exports = (app, c) => {
   app.post('/api/reset/:token', async (req, res) => {
     limit('reset|' + req.ip, 10);
     if (req.body.password !== req.body.confirm) fail(400, 'Passwords do not match');
+    if (String(req.body.password || '').length < 20) fail(400, 'Use at least 20 characters');
     const pw = await hashPw(req.body.password), t = take(req.params.token, 'reset');
     run('UPDATE users SET pw=? WHERE id=?', pw, t.uid);
     run('DELETE FROM tokens WHERE uid=?', t.uid);
@@ -98,9 +104,10 @@ module.exports = (app, c) => {
     run('DELETE FROM tokens WHERE uid=?', t.uid);
     res.json({ ok: true });
   });
-  app.post('/api/email', (req, res) => {
+  app.post('/api/email', async (req, res) => {
     const u = me(req);
     limit('email|' + u.id, 3);
+    if (!await bcrypt.compare(String(req.body.password || ''), u.pw)) fail(403, 'Wrong password');
     if (!mailer) fail(400, 'Email is not set up');
     const email = cleanEmail(req.body.email);
     taken(email, u.id);
@@ -143,7 +150,7 @@ module.exports = (app, c) => {
   app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
   app.get('/api/me', async (req, res) => {
     const u = me(req);
-    res.json({ email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
+    res.json({ prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
       links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
 
@@ -183,7 +190,7 @@ module.exports = (app, c) => {
       await pipeline(req, async function* (src) {
         for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
       }, fs.createWriteStream(t.part, { flags: 'a' }));
-      if (got === t.size) await fsp.rename(t.part, t.final);
+      if (got === t.size) { await fsp.rename(t.part, t.final); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); }
       res.json({ offset: got });
     } finally { busy.delete(t.final); }
   });
@@ -193,10 +200,17 @@ module.exports = (app, c) => {
   app.get('/d/box/:box', (req, res) => { const u = me(req); send(res, req.params.box === 'shared' ? 'shared' : u.id, safeName(req.query.name)); });
   async function remove(box, name) {
     await fsp.rm(path.join(folder(box), name), { force: true });
+    run('DELETE FROM notes WHERE box=? AND name=?', String(box), name);
     if (box === 'shared') run('DELETE FROM shared WHERE name=?', name);
     else run('DELETE FROM links WHERE uid=? AND name=?', box, name);
   }
   app.delete('/api/up/:box', async (req, res) => {
+    if (req.query.part) { // cancelled upload: discard the partial file
+      const t = await target(req);
+      await fsp.rm(t.part, { force: true });
+      if (t.shared && !t.done) run('DELETE FROM shared WHERE name=? AND uid=?', t.name, t.u.id);
+      return res.json({ ok: true });
+    }
     const u = me(req), name = safeName(req.query.name), shared = req.params.box === 'shared';
     if (shared && one('SELECT uid FROM shared WHERE name=?', name)?.uid !== u.id) fail(403, 'You can only delete your own uploads');
     await remove(shared ? 'shared' : u.id, name); res.json({ ok: true });
@@ -231,7 +245,7 @@ module.exports = (app, c) => {
   app.get('/api/f/:id', async (req, res) => {
     const l = link(req);
     if (!unlocked(req, l)) return res.status(401).json({ locked: true });
-    res.json({ name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
+    res.json({ note: noteOf(l.uid, l.name), name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
   });
   app.get('/d/f/:id', (req, res) => {
     const l = link(req);
@@ -239,11 +253,52 @@ module.exports = (app, c) => {
     countDownload(req, res, l, 'links'); send(res, l.uid, l.name);
   });
 
+  async function wipe(uid) {
+    for (const f of all('SELECT name FROM shared WHERE uid=?', uid)) await remove('shared', f.name);
+    await fsp.rm(folder(uid), { recursive: true, force: true });
+    const parts = path.join(folder('shared'), '.part');
+    for (const p of await fsp.readdir(parts)) if (p.startsWith(uid + '-')) await fsp.rm(path.join(parts, p), { force: true });
+    run('DELETE FROM notes WHERE box=?', String(uid)); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
+    run("UPDATE audit SET who='deleted user', name='(removed)' WHERE uid=?", uid);
+    run('UPDATE users SET email=NULL, verified=1, prefs=NULL WHERE id=?', uid);
+  }
+  app.post('/api/note', (req, res) => {
+    const u = me(req), name = safeName(req.body.name), shared = req.body.box === 'shared', box = shared ? 'shared' : String(u.id);
+    if (shared ? one('SELECT uid FROM shared WHERE name=?', name)?.uid !== u.id : !fs.existsSync(path.join(folder(u.id), name))) fail(403, 'Not your file');
+    run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', box, name, String(req.body.note || '').slice(0, 500));
+    res.json({ ok: true });
+  });
+  app.post('/api/prefs', (req, res) => { run('UPDATE users SET prefs=? WHERE id=?', JSON.stringify(req.body).slice(0, 200), me(req).id); res.json({ ok: true }); });
+  for (const [route, kind] of [['/api/password', 'reset'], ['/api/delete-account', 'delete']])
+    app.post(route, (req, res) => {
+      const u = me(req); limit(kind + '|' + u.id, 3);
+      if (!mailer || !u.email || !u.verified) fail(400, 'Add and confirm an email first');
+      sendLink(u.id, kind, u.email); res.json({ ok: true });
+    });
+  app.post('/api/delete/:token', async (req, res) => {
+    const t = take(req.params.token, 'delete');
+    await wipe(t.uid); run('DELETE FROM users WHERE id=?', t.uid); res.json({ ok: true });
+  });
+  app.post('/api/wipe', async (req, res) => { await wipe(me(req).id); res.json({ ok: true }); });
+  app.get('/api/export', async (req, res) => {
+    const u = me(req), zip = require('archiver')('zip', { store: true });
+    res.attachment('cratedrop-my-data.zip'); zip.on('error', () => res.destroy()); zip.pipe(res);
+    zip.append(JSON.stringify({ name: u.name, email: u.email, preferences: JSON.parse(u.prefs || 'null'),
+      links: all('SELECT name,downloads,expires FROM links WHERE uid=?', u.id),
+      uploads: all('SELECT at,name,box,size FROM audit WHERE uid=?', u.id),
+      notes: [...await list(u.id), ...(await sharedList()).filter(f => f.uid === u.id)].map(f => ({ name: f.name, note: f.note })) }, null, 2), { name: 'account.json' });
+    for (const f of await list(u.id)) zip.file(path.join(folder(u.id), f.name), { name: 'private/' + f.name });
+    for (const f of all('SELECT name FROM shared WHERE uid=?', u.id))
+      if (fs.existsSync(path.join(folder('shared'), f.name))) zip.file(path.join(folder('shared'), f.name), { name: 'shared/' + f.name });
+    zip.finalize();
+  });
+
   app.get('/api/admin', admin, async (req, res) => {
     const users = all('SELECT id,name,status,quota,exe,email,verified FROM users ORDER BY status DESC, name');
     for (const u of users) u.files = await list(u.id);
     res.json({ base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
       links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
+      audit: all('SELECT at,who,name,box,size FROM audit ORDER BY at DESC LIMIT 500'),
       old: all('SELECT id,title FROM shares ORDER BY created DESC') });
   });
   app.post('/api/users/:id', admin, async (req, res) => {
@@ -264,5 +319,5 @@ module.exports = (app, c) => {
   app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
   app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });
 
-  app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+  app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id', '/delete/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 };

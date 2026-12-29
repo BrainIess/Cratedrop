@@ -189,6 +189,7 @@ app.put('/api/s/:id/upload', async (req, res) => {
 });
 
 require('./users')(app, { db, SHARES, fail, admin, grant, has, limit, safeName, unlocked, countDownload });
+app.delete('/api/s/:id/upload', async (req, res) => { await fsp.rm((await target(req)).part, { force: true }); res.json({ ok: true }); });
 app.get('/s/:id', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use((err, req, res, next) => {
   if (res.headersSent) return res.destroy();

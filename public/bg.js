@@ -1,36 +1,42 @@
 'use strict';
-// Drifting line-art crates, drops and sparks that lean away from the pointer.
+// Triangle grid that splits apart around the pointer. Preferences are cached here and synced per account.
+const THEMES = { clay: ['#262624', '#30302e', '#d97757'], oled: ['#000000', '#111111', '#d97757'], navy: ['#0f172a', '#1e293b', '#38bdf8'],
+  forest: ['#10201a', '#1a3027', '#6fbf8b'], plum: ['#211829', '#31233d', '#c084fc'], slate: ['#202428', '#2d3339', '#e2b85c'] };
+const getPrefs = () => { try { return JSON.parse(localStorage.getItem('cd_prefs')) || {}; } catch { return {}; } };
+let setPrefs;
 (() => {
   const c = document.createElement('canvas'); c.id = 'bg'; c.setAttribute('aria-hidden', 'true'); document.body.prepend(c);
-  const x = c.getContext('2d'), still = matchMedia('(prefers-reduced-motion: reduce)');
-  const shapes = [new Path2D('M-10-10H10V10H-10ZM-10-10 10 10M10-10-10 10'), new Path2D('M0-12C0-12-8-2-8 4a8 8 0 0 0 16 0C8-2 0-12 0-12Z'),
-    new Path2D('M0-11V11M-11 0H11M-6-6 6 6M6-6-6 6')];
-  let w, h, dots = [], mx = -999, my = -999;
+  const x = c.getContext('2d'), S = 64, H = S * .866;
+  let p, w, h, mx = -999, my = -999, tris = [];
   function size() {
-    const r = devicePixelRatio || 1; w = innerWidth; h = innerHeight;
-    c.width = w * r; c.height = h * r; x.setTransform(r, 0, 0, r, 0, 0);
-    dots = Array.from({ length: Math.min(70, Math.round(w * h / 18000)) }, (_, i) => ({ x: Math.random() * w, y: Math.random() * h,
-      vx: (Math.random() - .5) * .25, vy: .08 + Math.random() * .22, px: 0, py: 0, a: Math.random() * 6, s: .6 + Math.random(), k: i % 3 }));
-    draw(false);
-  }
-  function draw(move) {
-    x.clearRect(0, 0, w, h);
-    for (const d of dots) {
-      if (move) {
-        d.x = (d.x + d.vx + w) % w; d.y = d.y > h + 20 ? -20 : d.y + d.vy; d.a += .003 * d.s;
-        const dx = d.x - mx, dy = d.y - my, far = Math.hypot(dx, dy) || 1, push = Math.max(0, 1 - far / 160) * 40;
-        d.px += (dx / far * push - d.px) * .08; d.py += (dy / far * push - d.py) * .08;
-      }
-      const X = d.x + d.px, Y = d.y + d.py, near = Math.hypot(X - mx, Y - my);
-      x.strokeStyle = x.fillStyle = '#d97757';
-      if (near < 190) { x.globalAlpha = (1 - near / 190) * .5; x.lineWidth = 1; x.beginPath(); x.moveTo(X, Y); x.lineTo(mx, my); x.stroke(); }
-      x.save(); x.translate(X, Y); x.rotate(d.k === 1 ? 0 : d.a); x.scale(d.s, d.s);
-      x.globalAlpha = near < 190 ? .7 : .25; x.lineWidth = 1.4 / d.s; x.stroke(shapes[d.k]); x.restore();
+    w = c.width = innerWidth; h = c.height = innerHeight; tris = [];
+    for (let r = 0; r * H < h; r++) for (let i = -1; i * S / 2 < w; i++) {
+      const up = (i + r) & 1, X = i * S / 2, a = r * H + (up ? H : 0), b = r * H + (up ? 0 : H);
+      tris.push({ pts: [[X, a], [X + S, a], [X + S / 2, b]], cx: X + S / 2, cy: r * H + H * (up ? 2 / 3 : 1 / 3), o: 0 });
     }
   }
+  function draw(t) {
+    x.clearRect(0, 0, w, h); x.strokeStyle = x.fillStyle = THEMES[p.theme][2];
+    for (const q of tris) {
+      const dx = q.cx - mx, dy = q.cy - my, d = Math.hypot(dx, dy) || 1;
+      q.o += ((p.on ? Math.max(0, 1 - d / 170) : 0) - q.o) * .1;
+      const wave = !p.on ? 0 : p.style === 'wave' ? Math.sin((q.cx + q.cy) / 120 - t / 900) : p.style === 'pulse' ? Math.sin(Math.hypot(q.cx - w / 2, q.cy - h / 2) / 70 - t / 600) : 0;
+      const drift = p.on && p.style === 'drift' ? Math.sin(t / 1400 + q.cx * .05 + q.cy * .03) * 5 : 0;
+      x.save(); x.translate(q.cx + dx / d * q.o * 30 + drift, q.cy + dy / d * q.o * 30 - drift); x.scale(1 - q.o * .3, 1 - q.o * .3);
+      x.beginPath(); for (const [a, b] of q.pts) x.lineTo(a - q.cx, b - q.cy); x.closePath();
+      x.globalAlpha = .1 + q.o * .5; x.stroke();
+      x.globalAlpha = Math.max(0, wave) * .07 + q.o * .12; x.fill(); x.restore();
+    }
+  }
+  setPrefs = next => {
+    p = { theme: 'clay', style: 'wave', on: !matchMedia('(prefers-reduced-motion: reduce)').matches, ...next };
+    if (!THEMES[p.theme]) p.theme = 'clay';
+    try { localStorage.setItem('cd_prefs', JSON.stringify(p)); } catch {}
+    ['--bg', '--panel', '--accent'].forEach((v, i) => document.documentElement.style.setProperty(v, THEMES[p.theme][i]));
+  };
   addEventListener('resize', size);
   addEventListener('pointermove', e => { mx = e.clientX; my = e.clientY; });
   document.addEventListener('pointerleave', () => { mx = my = -999; });
-  size();
-  (function loop() { if (!still.matches) draw(true); requestAnimationFrame(loop); })();
+  setPrefs(getPrefs()); size();
+  (function loop(t) { draw(t || 0); requestAnimationFrame(loop); })();
 })();

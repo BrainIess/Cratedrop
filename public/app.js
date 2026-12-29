@@ -10,12 +10,21 @@ async function api(url, opts = {}) {
 }
 const post = (url, body) => api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 
-function sendChunk(url, blob, onProgress) {
+let muted = localStorage.getItem('cd_muted') === '1', audio;
+function chime() {
+  if (muted || !audio) return;
+  [660, 880].forEach((f, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * .12;
+    o.frequency.value = f; g.gain.setValueAtTime(.06, t); g.gain.exponentialRampToValueAtTime(.001, t + .3);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .3);
+  });
+}
+function sendChunk(x, url, blob, onProgress) {
   return new Promise((ok, no) => {
-    const x = new XMLHttpRequest();
     x.open('PUT', url); x.setRequestHeader('x-cratedrop', '1');
     x.upload.onprogress = e => onProgress(e.loaded);
     x.onerror = () => no(new Error('Connection lost'));
+    x.onabort = () => no(Object.assign(new Error('Cancelled'), { status: 499 }));
     x.onload = () => {
       let d = {}; try { d = JSON.parse(x.responseText); } catch {}
       if (x.status === 200 || (x.status === 409 && d.offset >= 0)) ok(d.offset);
@@ -24,22 +33,33 @@ function sendChunk(url, blob, onProgress) {
     x.send(blob);
   });
 }
-async function upload(id, file, list) {
+async function upload(base, file, list) {
   const bar = h('progress', { max: file.size || 1, value: 0 }), note = h('small');
-  list.append(h('div', { className: 'row' }, h('span', { textContent: file.name }), bar, note));
-  const url = `${id}?name=${encodeURIComponent(file.name)}&size=${file.size}`;
+  let cancelled = false, xhr, speed = 0;
+  const cancel = h('button', { textContent: 'Cancel', className: 'quiet', onclick: () => { cancelled = true; xhr?.abort(); } });
+  list.append(h('div', { className: 'row' }, h('span', { textContent: file.name }), bar, note, cancel));
+  const url = `${base}?name=${encodeURIComponent(file.name)}&size=${file.size}`;
   for (let fails = 0; ;) {
     try {
-      let at = (await api(url)).offset;
+      let at = (await api(url)).offset, last = at, when = performance.now();
       do {
-        at = await sendChunk(url + '&offset=' + at, file.slice(at, at + CHUNK), n => { bar.value = at + n; note.textContent = size(at + n) + ' of ' + size(file.size); });
+        if (cancelled) throw Object.assign(new Error('Cancelled'), { status: 499 });
+        xhr = new XMLHttpRequest();
+        at = await sendChunk(xhr, url + '&offset=' + at, file.slice(at, at + CHUNK), n => {
+          const now = performance.now(), sent = at + n;
+          if (now - when > 500) { const r = (sent - last) / (now - when) * 1000; speed = speed ? speed * .7 + r * .3 : r; last = sent; when = now; }
+          bar.value = sent;
+          const eta = speed > 0 ? Math.ceil((file.size - sent) / speed) : 0;
+          note.textContent = `${size(sent)} of ${size(file.size)}` + (speed > 0 ? `, ${(speed * 8 / 1e6).toFixed(1)} Mbps, ${eta > 60 ? Math.ceil(eta / 60) + ' min' : eta + ' s'} left` : '');
+        });
         fails = 0;
       } while (at < file.size);
-      bar.value = bar.max; note.textContent = 'Uploaded'; return true;
+      bar.value = bar.max; note.textContent = 'Uploaded'; cancel.remove(); chime(); return true;
     } catch (e) {
+      if (cancelled) { await api(url + '&part=1', { method: 'DELETE' }).catch(() => {}); note.textContent = 'Cancelled'; cancel.remove(); return false; }
       const retry = !e.status || e.status === 423 || e.status >= 500;
-      if (!retry || ++fails > 8) { note.textContent = e.message + '. Add the same file again to resume.'; return false; }
-      note.textContent = 'Retrying…'; await new Promise(r => setTimeout(r, fails * 2000));
+      if (!retry || ++fails > 8) { note.textContent = e.message; cancel.remove(); return false; }
+      note.textContent = 'Retrying'; await new Promise(r => setTimeout(r, fails * 2000));
     }
   }
 }
@@ -56,6 +76,7 @@ window.ondragover = window.ondrop = e => e.preventDefault();
 let uploading = 0;
 window.onbeforeunload = e => { if (uploading) e.preventDefault(); };
 async function run(id, chosen, list) {
+  audio ??= new AudioContext(); audio.resume();
   uploading++; let ok = true;
   for (const f of chosen) ok = await upload(id, f, list) && ok;
   uploading--; return ok;
@@ -112,11 +133,15 @@ async function home() {
     const progress = h('div'), q = f => 'name=' + encodeURIComponent(f.name);
     return [...list.map(f => row(f.name,
       h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${f.owner || 'unknown'}${f.checked ? '' : ', not scanned'}` : '') }),
+      f.note && h('small', { textContent: f.note }),
+      (box === 'me' || f.uid === me.id) && btn('Note', async () => { const note = prompt('What is this file?', f.note); if (note !== null) { await post('/api/note', { box, name: f.name, note }); home(); } }),
       h('a', { className: 'btn', href: `/d/box/${box}?${q(f)}`, textContent: 'Download' }),
       box === 'me' && btn('Share', async () => share(f.name)),
       (box === 'me' || f.uid === me.id) && btn('Delete', async () => { if (confirm('Delete ' + f.name + '?')) { await del(`/api/up/${box}?${q(f)}`); home(); } }))),
-      dropzone(async chosen => { if (await run('/api/up/' + box, chosen, progress)) home(); }), progress];
+      dropzone(async chosen => { if (await run('/api/up/' + box, chosen, progress) && !uploading) home(); }), progress];
   };
+  if (me.prefs) setPrefs(me.prefs);
+  cog.hidden = false; cog.onclick = () => settings(me);
   const panel = h('div');
   const share = name => {
     panel.replaceChildren(form('Share ' + name, [['password', 'Password (optional)', 'password'], ['expires', 'Expires (optional)', 'datetime-local'], ['max', 'Max downloads (optional)', 'number']],
@@ -170,6 +195,7 @@ async function adminPage() {
     section('Shared bucket', ...d.shared.map(f => fileRow('shared', f, `${f.name} from ${f.owner || 'unknown'}`))),
     section('Public links', ...d.links.map(l => row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
       btn('Revoke', () => act(del('/api/admin/link/' + l.id)))))),
+    section('Upload audit log', ...d.audit.map(x => row(`${x.who}: ${x.name}`, h('small', { textContent: `${x.box}, ${size(x.size)}, ${new Date(x.at).toLocaleString()}` })))),
     section('Version 1 shares', ...d.old.map(s => row(s.title, copy((d.base || location.origin) + '/s/' + s.id),
       btn('Delete', async () => { if (confirm('Delete this share and its files?')) await act(del('/api/shares/' + s.id)); })))));
 }
@@ -181,20 +207,48 @@ async function linkPage(id) {
     return app.replaceChildren(form('This link is locked', [['password', 'Password', 'password']], 'Unlock',
       async v => { await post(`/api/f/${id}/unlock`, v); linkPage(id); }));
   }
-  app.replaceChildren(section(f.name, h('p', { textContent: `${size(f.size)}, shared by ${f.owner}` }),
+  app.replaceChildren(section(f.name, f.note && h('p', { textContent: f.note }),
+    h('p', { textContent: `${size(f.size)}, shared by ${f.owner}` }),
     f.program && h('p', { className: 'err', textContent: 'This is a program or script. Only run it if you trust the sender.' }),
     h('a', { className: 'btn', href: '/d/f/' + id, textContent: 'Download' }), h('small', { textContent: 'SHA-256: ' + f.sha })));
 }
 
 const [, kind, id] = location.pathname.split('/');
+const cog = h('button', { textContent: '⚙', title: 'Account settings', className: 'quiet', hidden: true });
+const mute = h('button', { className: 'quiet', textContent: muted ? 'Sound off' : 'Sound on', onclick: () => {
+  muted = !muted; localStorage.setItem('cd_muted', muted ? '1' : '0'); mute.textContent = muted ? 'Sound off' : 'Sound on'; } });
+document.querySelector('header').append(h('a', { className: 'btn home', textContent: '⌂ Home', href: kind === 'admin' ? '/admin' : '/' }), mute, cog,
+  h('a', { className: 'btn', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' }));
+
+function settings(me) {
+  const sent = () => alert('Check your email for the link.');
+  const prefs = { theme: 'clay', style: 'wave', on: true, ...getPrefs() };
+  const pick = (key, label, options) => {
+    const s = h('select', { onchange: async () => { prefs[key] = key === 'on' ? s.value === 'On' : s.value; setPrefs(prefs); await post('/api/prefs', prefs); } },
+      ...options.map(o => h('option', { textContent: o })));
+    s.value = key === 'on' ? (prefs.on ? 'On' : 'Off') : prefs[key];
+    return h('label', {}, label, s);
+  };
+  app.replaceChildren(
+    section('Background', pick('theme', 'Colour', Object.keys(THEMES)), pick('style', 'Animation style', ['wave', 'pulse', 'drift', 'still']), pick('on', 'Animation', ['On', 'Off'])),
+    form(me.email ? 'Change email: ' + me.email : 'Add email', [['email', 'New email', 'email'], ['password', 'Current password', 'password']], 'Send confirmation',
+      async v => { await post('/api/email', v); sent(); }),
+    section('Account',
+      btn('Change password (20+ characters)', async () => { await post('/api/password'); sent(); }),
+      btn('Download my data', async () => { if (confirm('Download a zip of your account details and files?')) location.href = '/api/export'; }),
+      btn('Delete all personal data', async () => { if (confirm('Permanently delete your files, links, notes, email and preferences? Your login stays.')) { await post('/api/wipe'); localStorage.removeItem('cd_prefs'); location.reload(); } }),
+      btn('Delete account', async () => { await post('/api/delete-account'); sent(); })));
+}
 if (kind === 's') sharePage(id);
 else if (kind === 'f') linkPage(id);
 else if (kind === 'admin') adminPage();
 else if (kind === 'join') joinPage();
-else if (kind === 'reset') app.replaceChildren(form('Choose a new password', [['password', 'New password (10+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']], 'Save password',
+else if (kind === 'reset') app.replaceChildren(form('Choose a new password', [['password', 'New password (20+ characters with a capital, number and symbol)', 'password'], ['confirm', 'Confirm password', 'password']], 'Save password',
   async v => { await post('/api/reset/' + id, v); done('Password changed. You can now sign in.'); }));
 else if (kind === 'confirm') app.replaceChildren(form('Confirm your email', [], 'Confirm',
   async () => { await post('/api/confirm/' + id); done('Email confirmed. You can sign in once your account is approved.'); }));
+else if (kind === 'delete') app.replaceChildren(form('Delete your account and all its files', [], 'Delete permanently',
+  async () => { await post('/api/delete/' + id); localStorage.removeItem('cd_prefs'); done('Your account has been deleted.'); }));
 else home();
 
 function done(text) { app.replaceChildren(h('p', { textContent: text }), h('a', { href: '/', textContent: 'Go to sign in' })); }

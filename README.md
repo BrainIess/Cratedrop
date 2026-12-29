@@ -40,3 +40,14 @@ Docker (Docker Desktop on Windows) and, for access from the internet, a reverse 
     docker compose start
 
 To restore: stop, copy the shares back, `docker compose cp ./backup/db/. cratedrop:/data/db`, run `docker compose run --rm -u root cratedrop chown -R node:node /data/db`, then start. Never run `docker compose down -v`.
+
+## Email (optional)
+Set `PUBLIC_URL` and the `SMTP_*` values in `.env` to enable sign-up confirmation, password resets, password changes and account deletion by email. With Resend: host `smtp.resend.com`, port 587, user `resend`, password = API key.
+
+## Account features
+- File notes, upload speed, time remaining, cancel and a completion sound with mute.
+- Settings (cog): email, password (20+ characters), data download, data and account deletion.
+- Six colour themes and an animated triangle grid, synced to the account.
+- Admin upload audit log.
+
+The header's Ko-fi button supports the original author. Change or remove it in `public/app.js`.

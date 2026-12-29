@@ -13,3 +13,4 @@ html{background:var(--bg)}body{background:none}#bg{position:fixed;inset:0;width:
 h1,h2,header b{font-family:"Tiempos Text",Georgia,"Times New Roman",serif;font-weight:500}
 .card{background:rgba(38,38,36,.82);border:1px solid var(--line);border-radius:12px;padding:1.25rem;margin-bottom:1rem}
 input,button,.btn,.row{border-radius:8px}
+header{flex-wrap:wrap}header .btn,header button{font-size:.85rem}header .home{margin-left:auto}select{font:inherit;padding:.5rem;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px}.card{background:color-mix(in srgb,var(--bg) 85%,transparent)}
