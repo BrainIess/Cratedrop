@@ -1,0 +1,196 @@
+'use strict';
+// Accounts, private folders, the shared bucket and single-file public links.
+const fs = require('fs'), fsp = fs.promises, path = require('path'), crypto = require('crypto');
+const bcrypt = require('bcryptjs'), { pipeline } = require('stream/promises');
+const PROGRAM = /\.(exe|msi|msix|bat|cmd|ps1|vbs|wsf|js|jar|scr|com|reg|lnk|hta|apk|sh)$/i;
+const GB = 2 ** 30;
+
+module.exports = (app, c) => {
+  const { db, SHARES, fail, admin, grant, has, limit, safeName, unlocked, countDownload } = c;
+  db.exec(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE,
+    pw TEXT, status TEXT DEFAULT 'pending', quota INTEGER DEFAULT 20, exe INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY, expires INTEGER);
+  CREATE TABLE IF NOT EXISTS shared(name TEXT PRIMARY KEY, uid INTEGER, checked INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY, uid INTEGER, name TEXT, sha TEXT, pw TEXT,
+    expires INTEGER, max INTEGER, downloads INTEGER DEFAULT 0)`);
+  const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
+  const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+  const random = () => crypto.randomBytes(16).toString('base64url');
+  const folder = box => box === 'shared' ? path.join(SHARES, '_shared') : path.join(SHARES, '_users', String(box));
+  const prepare = box => fs.mkdirSync(path.join(folder(box), '.part'), { recursive: true });
+  prepare('shared');
+  const stat = p => fsp.stat(p).catch(() => null);
+  async function list(box) {
+    prepare(box);
+    const out = [];
+    for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
+      if (f.isFile()) out.push({ name: f.name, size: (await fsp.stat(path.join(folder(box), f.name))).size });
+    return out;
+  }
+  const sharedList = async () => (await list('shared')).map(f => ({ ...f,
+    ...one('SELECT uid, checked, u.name AS owner FROM shared s LEFT JOIN users u ON u.id=s.uid WHERE s.name=?', f.name) }));
+
+  const scope = u => `user|${u.id}|${u.pw}`;
+  function me(req) {
+    const id = (req.headers.cookie || '').match(/(?:^|; )cd_uid=(\d+)/)?.[1];
+    const u = id && one('SELECT * FROM users WHERE id=?', Number(id));
+    if (!u || u.status !== 'active' || !has(req, 'cd_user', scope(u))) fail(401, 'Sign in required');
+    return u;
+  }
+  const hashPw = p => {
+    p = String(p || '');
+    if (p.length < 10 || Buffer.byteLength(p) > 72) fail(400, 'Password must be 10 to 72 characters');
+    return bcrypt.hash(p, 12);
+  };
+
+  app.post('/api/invites', admin, (req, res) => {
+    const token = random();
+    run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
+    res.json({ token });
+  });
+  app.post('/api/join/:token', async (req, res) => {
+    limit('join|' + req.ip, 10);
+    const name = String(req.body.name || '').trim();
+    if (!/^[\w.-]{3,24}$/.test(name)) fail(400, 'Username: 3 to 24 letters, numbers, dots or dashes');
+    const pw = await hashPw(req.body.password);
+    if (one('SELECT 1 AS x FROM users WHERE name=?', name)) fail(409, 'That username is taken');
+    if (!run('DELETE FROM invites WHERE hash=? AND expires>?', sha(req.params.token), Date.now()).changes)
+      fail(410, 'This invite has been used or has expired');
+    run('INSERT INTO users(name,pw) VALUES(?,?)', name, pw);
+    res.json({ ok: true });
+  });
+  const dummy = bcrypt.hashSync(random(), 12);
+  app.post('/api/signin', async (req, res) => {
+    const name = String(req.body.name || '').trim();
+    limit(`in|${req.ip}`, 20); limit(`in|${req.ip}|${name.toLowerCase()}`, 6);
+    const u = one('SELECT * FROM users WHERE name=?', name);
+    if (!await bcrypt.compare(String(req.body.password || ''), u?.pw || dummy) || !u) fail(401, 'Wrong username or password');
+    if (u.status !== 'active') fail(403, u.status === 'pending' ? 'Waiting for approval' : 'Account disabled');
+    grant(req, res, 'cd_user', scope(u));
+    res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
+    res.json({ ok: true });
+  });
+  app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
+  app.get('/api/me', async (req, res) => {
+    const u = me(req);
+    res.json({ id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
+      links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
+  });
+
+  // Uploads: same offset protocol as version 1.
+  const busy = new Set();
+  async function target(req) {
+    const u = me(req), shared = req.params.box === 'shared', box = shared ? 'shared' : u.id;
+    prepare(box);
+    const name = safeName(req.query.name), size = Number(req.query.size);
+    if (!Number.isSafeInteger(size) || size < 0) fail(400, 'Bad size');
+    const parts = path.join(folder(box), '.part'), key = `${u.id}-${size}-${name}`;
+    const final = path.join(folder(box), name), part = path.join(parts, key);
+    const done = await stat(final), owner = shared && one('SELECT uid FROM shared WHERE name=?', name);
+    if ((owner && owner.uid !== u.id) || (done && done.size !== size)) fail(409, 'A file with this name already exists');
+    const offset = done ? size : (await stat(part))?.size || 0;
+    if (!done) {
+      const reserved = (await fsp.readdir(parts)).filter(p => p !== key && (shared || p.startsWith(u.id + '-')))
+        .reduce((n, p) => n + Number(p.split('-')[1] || 0), 0);
+      const used = (await list(box)).reduce((n, f) => n + f.size, 0);
+      const quota = (shared ? Number(process.env.SHARED_QUOTA_GB || 100) : u.quota) * GB;
+      if (used + reserved + size > quota) fail(413, 'Not enough storage allowance');
+      const disk = await fsp.statfs(SHARES);
+      if (disk.bavail * disk.bsize - (size - offset) < Number(process.env.MIN_FREE_GB || 20) * GB) fail(507, 'The drive is too full');
+    }
+    return { u, shared, name, size, final, part, offset, done };
+  }
+  app.get('/api/up/:box', async (req, res) => res.json({ offset: (await target(req)).offset }));
+  app.put('/api/up/:box', async (req, res) => {
+    const t = await target(req);
+    if (t.done) return res.json({ offset: t.size });
+    if (busy.has(t.final)) fail(423, 'Upload already running');
+    busy.add(t.final);
+    try {
+      if (t.shared) run('INSERT OR IGNORE INTO shared(name,uid) VALUES(?,?)', t.name, t.u.id);
+      let got = (await stat(t.part))?.size || 0;
+      if (Number(req.query.offset) !== got) return res.status(409).json({ offset: got });
+      await pipeline(req, async function* (src) {
+        for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
+      }, fs.createWriteStream(t.part, { flags: 'a' }));
+      if (got === t.size) await fsp.rename(t.part, t.final);
+      res.json({ offset: got });
+    } finally { busy.delete(t.final); }
+  });
+
+  const send = (res, box, name) => res.download(path.join(folder(box), name), name, { dotfiles: 'allow' },
+    err => { if (err && !res.headersSent) res.sendStatus(err.status || 500); });
+  app.get('/d/box/:box', (req, res) => { const u = me(req); send(res, req.params.box === 'shared' ? 'shared' : u.id, safeName(req.query.name)); });
+  async function remove(box, name) {
+    await fsp.rm(path.join(folder(box), name), { force: true });
+    if (box === 'shared') run('DELETE FROM shared WHERE name=?', name);
+    else run('DELETE FROM links WHERE uid=? AND name=?', box, name);
+  }
+  app.delete('/api/up/:box', async (req, res) => {
+    const u = me(req), name = safeName(req.query.name), shared = req.params.box === 'shared';
+    if (shared && one('SELECT uid FROM shared WHERE name=?', name)?.uid !== u.id) fail(403, 'You can only delete your own uploads');
+    await remove(shared ? 'shared' : u.id, name); res.json({ ok: true });
+  });
+
+  app.post('/api/links', async (req, res) => {
+    const u = me(req), b = req.body, name = safeName(b.name), file = path.join(folder(u.id), name);
+    if (!await stat(file)) fail(404, 'File not found');
+    if (PROGRAM.test(name) && !u.exe) fail(403, 'Ask the admin to allow public program links');
+    const pw = b.password ? String(b.password) : '';
+    if (pw && (pw.length < 4 || Buffer.byteLength(pw) > 72)) fail(400, 'Link password must be 4 to 72 characters');
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    const id = random();
+    run('INSERT INTO links(id,uid,name,sha,pw,expires,max) VALUES(?,?,?,?,?,?,?)', id, u.id, name, hash.digest('hex'),
+      pw ? await bcrypt.hash(pw, 12) : null, Date.parse(b.expires) || null, Math.max(0, parseInt(b.max) || 0) || null);
+    res.json({ id });
+  });
+  app.delete('/api/links/:id', (req, res) => { run('DELETE FROM links WHERE id=? AND uid=?', req.params.id, me(req).id); res.json({ ok: true }); });
+  function link(req) {
+    const l = one(`SELECT l.*, u.name AS owner, u.status, u.exe FROM links l JOIN users u ON u.id=l.uid WHERE l.id=?`, req.params.id);
+    if (!l || l.status !== 'active' || (l.expires && l.expires < Date.now()) || (PROGRAM.test(l.name) && !l.exe))
+      fail(404, 'This link does not exist or has expired.');
+    return l;
+  }
+  app.post('/api/f/:id/unlock', async (req, res) => {
+    const l = link(req);
+    limit(`pw|${l.id}|${req.ip}`, 5); limit('pw|' + l.id, 50);
+    if (l.pw && !await bcrypt.compare(String(req.body.password || ''), l.pw)) fail(401, 'Wrong password');
+    grant(req, res, 'cd_u_' + l.id, 'unlock|' + l.id + l.pw); res.json({ ok: true });
+  });
+  app.get('/api/f/:id', async (req, res) => {
+    const l = link(req);
+    if (!unlocked(req, l)) return res.status(401).json({ locked: true });
+    res.json({ name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
+  });
+  app.get('/d/f/:id', (req, res) => {
+    const l = link(req);
+    if (!unlocked(req, l)) fail(401, 'Locked. Open the link page first.');
+    countDownload(req, res, l, 'links'); send(res, l.uid, l.name);
+  });
+
+  app.get('/api/admin', admin, async (req, res) => {
+    const users = all('SELECT id,name,status,quota,exe FROM users ORDER BY status DESC, name');
+    for (const u of users) u.files = await list(u.id);
+    res.json({ base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
+      links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
+      old: all('SELECT id,title FROM shares ORDER BY created DESC') });
+  });
+  app.post('/api/users/:id', admin, async (req, res) => {
+    const id = Number(req.params.id), b = req.body;
+    if (['active', 'disabled'].includes(b.status)) run('UPDATE users SET status=? WHERE id=?', b.status, id);
+    if (b.status === 'disabled') run('DELETE FROM links WHERE uid=?', id);
+    if (b.quota > 0) run('UPDATE users SET quota=? WHERE id=?', Number(b.quota), id);
+    if (b.exe !== undefined) run('UPDATE users SET exe=? WHERE id=?', b.exe ? 1 : 0, id);
+    if (b.password) run('UPDATE users SET pw=? WHERE id=?', await hashPw(b.password), id);
+    res.json({ ok: true });
+  });
+  app.delete('/api/users/:id', admin, (req, res) => { run("DELETE FROM users WHERE id=? AND status='pending'", Number(req.params.id)); res.json({ ok: true }); });
+  app.delete('/api/admin/file', admin, async (req, res) => {
+    await remove(req.query.box === 'shared' ? 'shared' : Number(req.query.box), safeName(req.query.name)); res.json({ ok: true });
+  });
+  app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
+  app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });
+
+  app.get(['/admin', '/join/:id', '/f/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+};

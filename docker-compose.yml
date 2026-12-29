@@ -1,0 +1,13 @@
+services:
+  cratedrop:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${BIND:-127.0.0.1}:2118:8080"
+      - "${ADMIN_BIND:-0.0.0.0}:2119:2119"   # home network and Tailscale; never forward on the router
+    volumes:
+      - db:/data/db                                # named volume: SQLite is safer off NTFS mounts
+      - "${SHARES_DIR:-./data/shares}:/data/shares"
+volumes:
+  db:
