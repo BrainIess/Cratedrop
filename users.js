@@ -28,6 +28,39 @@ module.exports = (app, c) => {
   db.exec('CREATE TABLE IF NOT EXISTS meta(box TEXT, name TEXT, folder TEXT, tags TEXT, PRIMARY KEY(box,name))');
   const metaOf = (box, name) => db.prepare('SELECT folder,tags FROM meta WHERE box=? AND name=?').get(String(box), name) || { folder: '', tags: '' };
   db.exec('CREATE TABLE IF NOT EXISTS folders(box TEXT, name TEXT, PRIMARY KEY(box,name))');
+  for (const col of ['seen INTEGER', 'prev INTEGER']) try { db.exec('ALTER TABLE users ADD ' + col); } catch {}
+  db.exec('CREATE TABLE IF NOT EXISTS bin(id INTEGER PRIMARY KEY AUTOINCREMENT, box TEXT, name TEXT, at INTEGER, uid INTEGER, size INTEGER, note TEXT, folder TEXT, tags TEXT)');
+  const binFile = b => path.join(folder(b.box), '.trash', String(b.id));
+  async function trash(box, name) {
+    const from = path.join(folder(box), name), st = await fsp.stat(from).catch(() => null);
+    if (!st) return;
+    const uid = box === 'shared' ? one('SELECT uid FROM shared WHERE name=?', name)?.uid ?? 0 : Number(box), m = metaOf(box, name);
+    const added = run('INSERT INTO bin(box,name,at,uid,size,note,folder,tags) VALUES(?,?,?,?,?,?,?,?)', String(box), name, Date.now(), uid, st.size, noteOf(box, name), m.folder, m.tags);
+    await fsp.mkdir(path.join(folder(box), '.trash'), { recursive: true });
+    await fsp.rename(from, binFile({ box: String(box), id: Number(added.lastInsertRowid) }));
+  }
+  async function binAction(b, action) {
+    if (!b) fail(404, 'Not in the bin');
+    if (action === 'restore') {
+      const to = path.join(folder(b.box), b.name);
+      if (fs.existsSync(to)) fail(409, 'A file with that name exists now');
+      await fsp.rename(binFile(b), to);
+      if (b.box === 'shared') run('INSERT OR REPLACE INTO shared(name,uid) VALUES(?,?)', b.name, b.uid);
+      run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', b.box, b.name, b.note);
+      run('INSERT OR REPLACE INTO meta VALUES(?,?,?,?)', b.box, b.name, b.folder, b.tags);
+    } else await fsp.rm(binFile(b), { force: true });
+    run('DELETE FROM bin WHERE id=?', b.id);
+  }
+  setInterval(async () => {
+    for (const b of all('SELECT * FROM bin WHERE at<?', Date.now() - 30 * 864e5)) await binAction(b, 'purge').catch(console.error);
+  }, 36e5).unref();
+  // Optional alerts to the admin: a Discord webhook and/or an email address.
+  function notify(text) {
+    const hook = process.env.DISCORD_WEBHOOK, to = process.env.ADMIN_EMAIL;
+    if (hook?.startsWith('https://')) fetch(hook, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: text.slice(0, 500), allowed_mentions: { parse: [] } }) }).catch(e => console.error('Discord failed:', e.message));
+    if (to && mailer) mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject: 'CrateDrop alert', text }).catch(e => console.error('Email failed:', e.message));
+  }
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -39,7 +72,7 @@ module.exports = (app, c) => {
     prepare(box);
     const out = [];
     for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
-      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), ...metaOf(box, f.name), size: (await fsp.stat(path.join(folder(box), f.name))).size });
+      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), ...metaOf(box, f.name), ...await fsp.stat(path.join(folder(box), f.name)).then(s => ({ size: s.size, at: s.mtimeMs })) });
     return out;
   }
   const sharedList = async () => (await list('shared')).map(f => ({ ...f,
@@ -136,6 +169,7 @@ module.exports = (app, c) => {
       fail(410, 'This invite has been used or has expired');
     const added = run('INSERT INTO users(name,pw,email,verified) VALUES(?,?,?,?)', name, pw, email, email ? 0 : 1);
     if (email) sendLink(Number(added.lastInsertRowid), 'confirm', email);
+    notify(`CrateDrop: ${name} signed up and needs approval.`);
     res.json({ ok: true });
   });
   const dummy = bcrypt.hashSync(random(), 12);
@@ -147,6 +181,7 @@ module.exports = (app, c) => {
     if (!u.verified && mailer) { sendLink(u.id, 'confirm', u.email); fail(403, 'Confirm your email first. We have sent a new link.'); }
     if (u.status !== 'active') fail(403, u.status === 'pending' ? 'Waiting for approval' : 'Account disabled');
     grant(req, res, 'cd_user', scope(u));
+    run('UPDATE users SET prev=seen, seen=? WHERE id=?', Date.now(), u.id);
     res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
     res.json({ ok: true });
   });
@@ -154,7 +189,8 @@ module.exports = (app, c) => {
   app.get('/api/me', async (req, res) => {
     const u = me(req);
     const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
-    res.json({ folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: await sharedList(),
+    res.json({ folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
+      sharedQuota: Number(process.env.SHARED_QUOTA_GB || 100), bin: all("SELECT id,box,name,at,size FROM bin WHERE uid=? ORDER BY at DESC", u.id),
       links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
 
@@ -194,7 +230,7 @@ module.exports = (app, c) => {
       await pipeline(req, async function* (src) {
         for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
       }, fs.createWriteStream(t.part, { flags: 'a' }));
-      if (got === t.size) { await fsp.rename(t.part, t.final); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); }
+      if (got === t.size) { await fsp.rename(t.part, t.final); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); if (t.shared) notify(`CrateDrop: ${t.u.name} added ${t.name} to the shared bucket.`); }
       res.json({ offset: got });
     } finally { busy.delete(t.final); }
   });
@@ -203,7 +239,7 @@ module.exports = (app, c) => {
     err => { if (err && !res.headersSent) res.sendStatus(err.status || 500); });
   app.get('/d/box/:box', (req, res) => { const u = me(req); send(res, req.params.box === 'shared' ? 'shared' : u.id, safeName(req.query.name)); });
   async function remove(box, name) {
-    await fsp.rm(path.join(folder(box), name), { force: true });
+    await trash(box, name);
     run('DELETE FROM notes WHERE box=? AND name=?', String(box), name);
     run('DELETE FROM meta WHERE box=? AND name=?', String(box), name);
     if (box === 'shared') run('DELETE FROM shared WHERE name=?', name);
@@ -263,7 +299,8 @@ module.exports = (app, c) => {
     await fsp.rm(folder(uid), { recursive: true, force: true });
     const parts = path.join(folder('shared'), '.part');
     for (const p of await fsp.readdir(parts)) if (p.startsWith(uid + '-')) await fsp.rm(path.join(parts, p), { force: true });
-    run('DELETE FROM notes WHERE box=?', String(uid)); run('DELETE FROM meta WHERE box=?', String(uid)); run('DELETE FROM folders WHERE box=?', String(uid)); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
+    run('DELETE FROM notes WHERE box=?', String(uid)); run('DELETE FROM meta WHERE box=?', String(uid)); run('DELETE FROM folders WHERE box=?', String(uid));
+    for (const b of all('SELECT * FROM bin WHERE uid=?', uid)) await binAction(b, 'purge'); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
     run("UPDATE audit SET who='deleted user', name='(removed)' WHERE uid=?", uid);
     run('UPDATE users SET email=NULL, verified=1, prefs=NULL WHERE id=?', uid);
   }
@@ -295,15 +332,16 @@ module.exports = (app, c) => {
   // Sharing a folder: snapshot it into one zip in My files, which then gets an ordinary public link.
   app.post('/api/zipfolder', async (req, res) => {
     const u = me(req), wanted = String(req.body.folder || ''), all_ = await list(u.id);
-    const picked = all_.filter(f => wanted && f.folder === wanted);
-    if (!picked.length) fail(404, 'That folder is empty');
+    const shared = req.body.box === 'shared', from = folder(shared ? 'shared' : u.id); // shared: only your own uploads
+    const picked = (shared ? (await sharedList()).filter(f => f.uid === u.id) : all_).filter(f => wanted && f.folder === wanted);
+    if (!picked.length) fail(404, 'You have no files of your own in that folder');
     if (!u.exe && picked.some(f => PROGRAM.test(f.name))) fail(403, 'This folder holds programs. Ask the admin to allow public program links.');
     const bytes = list_ => list_.reduce((n, f) => n + f.size, 0), disk = await fsp.statfs(SHARES);
     if (bytes(all_) + bytes(picked) > u.quota * GB || disk.bavail * disk.bsize - bytes(picked) < Number(process.env.MIN_FREE_GB || 20) * GB)
       fail(413, 'Not enough space to zip this folder');
     const name = safeName(`${wanted}-${Date.now()}.zip`), tmp = path.join(folder(u.id), '.part', `${u.id}-${bytes(picked)}-${name}`);
     const zip = require('archiver')('zip', { store: true });
-    for (const f of picked) zip.file(path.join(folder(u.id), f.name), { name: f.name });
+    for (const f of picked) zip.file(path.join(from, f.name), { name: f.name });
     zip.finalize();
     await pipeline(zip, fs.createWriteStream(tmp));
     await fsp.rename(tmp, path.join(folder(u.id), name));
@@ -335,10 +373,17 @@ module.exports = (app, c) => {
     zip.finalize();
   });
 
+  app.post('/api/bin/:id', async (req, res) => {
+    await binAction(one('SELECT * FROM bin WHERE id=? AND uid=?', Number(req.params.id), me(req).id), req.body.action); res.json({ ok: true });
+  });
+  app.post('/api/admin/bin/:id', admin, async (req, res) => {
+    await binAction(one('SELECT * FROM bin WHERE id=?', Number(req.params.id)), req.body.action); res.json({ ok: true });
+  });
   app.get('/api/admin', admin, async (req, res) => {
     const users = all('SELECT id,name,status,quota,exe,email,verified FROM users ORDER BY status DESC, name');
     for (const u of users) u.files = await list(u.id);
-    res.json({ base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
+    const st = await fsp.statfs(SHARES);
+    res.json({ disk: { free: st.bavail * st.bsize, total: st.blocks * st.bsize }, bin: all('SELECT id,box,name,at,size FROM bin ORDER BY at DESC'), base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
       links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
       audit: all('SELECT at,who,name,box,size FROM audit ORDER BY at DESC LIMIT 500'),
       old: all('SELECT id,title FROM shares ORDER BY created DESC') });

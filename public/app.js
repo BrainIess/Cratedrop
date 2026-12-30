@@ -169,8 +169,8 @@ async function home() {
     const point = (title, text) => h('div', {}, h('b', { textContent: title }), h('p', { textContent: text }));
     return app.replaceChildren(h('div', { className: 'landing' },
       h('section', { className: 'card' },
-        h('h1', { textContent: 'Share big files with your own people' }),
-        h('p', { textContent: 'CrateDrop is a private, self-hosted place for friends and family to swap 3D models, mods, tools and other large files. Files live on our own server, not a commercial cloud.' }),
+        h('h1', { textContent: 'Share files with your own people' }),
+        h('p', { textContent: 'CrateDrop is a private, self-hosted place for friends and family to swap files, big and small. Files live on our own server, not a commercial cloud.' }),
         point('Your own folders', 'Upload, tag, add notes and keep things organised.'),
         point('A shared bucket', 'Drop files where everyone with an account can grab them.'),
         point('Download links', 'Send a file to anyone, with an optional password, expiry or download limit.')),
@@ -180,7 +180,7 @@ async function home() {
           btn('Forgot password?', async () => forgot()),
           h('p', { textContent: 'No account yet? CrateDrop is invite only. Contact your admin for an invite link.' })))));
   }
-  view = 'home';
+  view = 'home'; hidePop();
   if (me.prefs) setPrefs(me.prefs);
   cog.hidden = false; cog.onclick = () => settings(me);
   const panel = h('div');
@@ -209,7 +209,7 @@ async function home() {
       const tick = mine && h('input', { type: 'checkbox', ariaLabel: 'Select ' + f.name, onchange: () => tick.checked ? picked.add(f.name) : picked.delete(f.name) });
       const el = h('div', { className: 'row file', draggable: mine,
         ondragstart: e => e.dataTransfer.setData('text/cratedrop', JSON.stringify({ box, names: picked.has(f.name) ? [...picked] : [f.name] })) },
-        h('div', { className: 'top' }, tick, h('b', { textContent: f.name }),
+        h('div', { className: 'top' }, tick || h('span', { className: 'gap' }), preview(`/d/box/${box}?${q}`, f), h('b', { textContent: f.name }), f.isNew && h('small', { className: 'new', textContent: 'New' }),
           h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${f.owner || 'unknown'}${f.checked ? '' : ', not scanned'}` : '') }),
           f.folder && h('small', { textContent: '📁 ' + f.folder }), ...own.map(t => h('small', { className: 'tag', textContent: t }))),
         h('div', { className: 'memo', textContent: f.note || '' }),
@@ -230,38 +230,52 @@ async function home() {
     };
     const search = h('input', { type: 'search', placeholder: 'Search', value: state.text, oninput: () => { state.text = search.value.toLowerCase(); apply(); } });
     const selects = [choose('tag', 'All tags', tags), choose('folder', 'All folders', folders)];
-    const chip = name => h('button', { className: 'folder' + (state.folder === name ? ' on' : ''), textContent: '📁 ' + (name || 'All files'),
-      onclick: () => { state.folder = name; home(); },
-      ondragover: e => e.preventDefault(),
-      ondrop: e => {
-        e.preventDefault();
+    const dropTo = (el, name) => {
+      el.ondragover = e => { e.preventDefault(); e.stopPropagation(); };
+      el.ondrop = e => {
+        e.preventDefault(); e.stopPropagation();
         const data = e.dataTransfer.getData('text/cratedrop');
         if (!data) return enqueue(box, [...e.dataTransfer.files], name);
         const moved = JSON.parse(data);
         if (moved.box === box) move(moved.names, name).catch(x => alert(x.message));
-      } });
-    const list = files.map(fileRow);
-    apply();
+      };
+      return el;
+    };
+    files.map(fileRow);
+    const groups = folders.map(name => {
+      const inside = rows.filter(r => r.f.folder === name);
+      const el = dropTo(h('div', { className: 'group' },
+        h('div', { className: 'head' }, h('h3', { textContent: '📁 ' + name }), h('small', { textContent: inside.length + (inside.length === 1 ? ' file' : ' files') }),
+          inside.length ? btn('Share folder', async () => {
+            if (box === 'shared' && !confirm('The public link will include only the files you uploaded to this folder. Continue?')) return;
+            const made = await post('/api/zipfolder', { box, folder: name }); share(made.name);
+          }) : btn('Remove folder', async () => { await post('/api/folder', { box, name, remove: true }); state.folder = ''; home(); })),
+        ...inside.map(r => r.el)), name);
+      return { name, el, inside };
+    });
+    const loose = dropTo(h('div', { className: 'loose' }, ...rows.filter(r => !r.f.folder).map(r => r.el)), '');
+    const filter = () => {
+      apply();
+      for (const g of groups) g.el.hidden = (state.folder && g.name !== state.folder) || ((state.text || state.tag) && g.inside.every(r => r.el.hidden));
+    };
+    search.oninput = () => { state.text = search.value.toLowerCase(); filter(); };
+    selects[0].onchange = () => { state.tag = selects[0].value; filter(); };
+    filter();
     return h('section', { className: 'card' },
       h('div', { className: 'head' }, h('h2', { textContent: title }), extra, search, ...selects),
       h('div', { className: 'bar' },
         btn('New folder', async () => { const name = prompt('Folder name'); if (name) { await post('/api/folder', { box, name }); home(); } }),
         btn('Move to folder', () => ask('folder', 'Folder name (empty to take out)', state.folder)),
-        btn('Tag selected', () => ask('tags', 'Tags, separated by commas')),
-        box === 'me' && btn('Share folder', async () => {
-          if (!state.folder) return alert('Open a folder first');
-          const { name } = await post('/api/zipfolder', { folder: state.folder }); share(name);
-        }),
-        state.folder && !files.some(f => f.folder === state.folder) && btn('Remove folder', async () => { await post('/api/folder', { box, name: state.folder, remove: true }); state.folder = ''; home(); })),
-      folders.length && h('div', { className: 'bar' }, chip(''), ...folders.map(chip)),
-      ...list, dropzone(chosen => enqueue(box, chosen)));
+        btn('Tag selected', () => ask('tags', 'Tags, separated by commas'))),
+      ...groups.map(g => g.el), loose, dropzone(chosen => enqueue(box, chosen)));
   };
   const used = me.files.reduce((n, f) => n + f.size, 0);
   app.replaceChildren(panel,
     bucket('me', 'My files', me.files, h('small', { textContent: `${size(used)} of ${me.quota} GB used` })),
-    section('My public links', ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
+    section('My public links', !me.links.length && h('small', { textContent: 'No links yet. Press Share on one of your files.' }), ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
       copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); })))),
-    bucket('shared', 'Shared bucket', me.shared, false));
+    bucket('shared', 'Shared bucket', me.shared, h('small', { textContent: `${size(me.shared.reduce((n, f) => n + f.size, 0))} of ${me.sharedQuota} GB used` })),
+    binSection(me.bin, '/api/bin/', home));
 }
 
 let adminFind = '';
@@ -290,7 +304,7 @@ async function adminPage() {
   const fileRow = (box, f, owner) => {
     const q = `box=${box}&name=${encodeURIComponent(f.name)}`;
     return track(h('div', { className: 'row file' },
-      h('div', { className: 'top' }, h('b', { textContent: f.name }), h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${owner}${f.checked ? '' : ', not scanned'}` : '') }),
+      h('div', { className: 'top' }, preview('/api/admin/file?' + q, f), h('b', { textContent: f.name }), h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${owner}${f.checked ? '' : ', not scanned'}` : '') }),
         f.folder && h('small', { textContent: '📁 ' + f.folder }), ...(f.tags ? f.tags.split(',') : []).map(t => h('small', { className: 'tag', textContent: t }))),
       h('div', { className: 'memo', textContent: f.note || '' }),
       h('div', { className: 'acts' }, h('a', { className: 'btn', href: '/api/admin/file?' + q, textContent: 'Download' }),
@@ -304,7 +318,7 @@ async function adminPage() {
   const pending = d.users.filter(u => u.status === 'pending').length;
   const all = [...d.shared, ...d.users.flatMap(u => u.files)];
   app.replaceChildren(
-    section('Admin', h('small', { textContent: `${d.users.length} accounts, ${pending} waiting for approval, ${total(all)} stored` }),
+    section('Admin', h('small', { textContent: `${d.users.length} accounts, ${pending} waiting for approval, ${total(all)} stored, ${size(d.disk.free)} free of ${size(d.disk.total)} on the drive` }),
       btn('Create invite link', async () => {
         const url = (d.base || location.origin) + '/join/' + (await post('/api/invites')).token;
         invite.textContent = url; prompt('Single use, expires in 7 days', url);
@@ -319,6 +333,7 @@ async function adminPage() {
         btn('Reset password', async () => { const password = prompt('New password: 10+ characters with a capital, number and symbol'); if (password) await set(u, { password }); })),
       ...u.files.map(f => fileRow(u.id, f, u.name)))),
     section('Shared bucket', h('small', { textContent: total(d.shared) + ' used' }), ...d.shared.map(f => fileRow('shared', f, f.owner || 'unknown'))),
+    binSection(d.bin, '/api/admin/bin/', adminPage),
     section('Public links', ...d.links.map(l => track(row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
       btn('Revoke', () => act(del('/api/admin/link/' + l.id)))), l.name, l.owner))),
     section('Upload audit log', ...d.audit.map(x => track(row(`${x.who}: ${x.name}`, h('small', { textContent: `${x.box}, ${size(x.size)}, ${new Date(x.at).toLocaleString()}` })), x.who, x.name, x.box))),
