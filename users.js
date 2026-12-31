@@ -62,8 +62,16 @@ module.exports = (app, c) => {
     if (to && mailer) mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject: 'CrateDrop alert', text }).catch(e => console.error('Email failed:', e.message));
   }
   let social, auth;
+  db.exec('CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, uid INTEGER, agent TEXT, ip TEXT, at INTEGER)');
+  const sidOf = req => (req.headers.cookie || '').match(/(?:^|; )cd_sid=([\w-]+)/)?.[1] || '';
   const session = (req, res, u) => {
-    grant(req, res, 'cd_user', scope(u));
+    const sid = random(), agent = String(req.get('user-agent') || 'Unknown device').slice(0, 200);
+    if (one('SELECT 1 AS x FROM sessions WHERE uid=?', u.id) && !one('SELECT 1 AS x FROM sessions WHERE uid=? AND agent=?', u.id, agent))
+      run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)", u.id, 'New sign-in from ' + agent.slice(0, 80), Date.now());
+    run('DELETE FROM sessions WHERE at<?', Date.now() - 12 * 36e5);
+    run('INSERT INTO sessions VALUES(?,?,?,?,?)', sid, u.id, agent, req.ip, Date.now());
+    res.cookie('cd_sid', sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
+    grant(req, res, 'cd_user', scope(u) + '|' + sid);
     run('UPDATE users SET prev=seen, seen=? WHERE id=?', Date.now(), u.id);
     res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
   };
@@ -95,7 +103,7 @@ module.exports = (app, c) => {
   function me(req) {
     const id = (req.headers.cookie || '').match(/(?:^|; )cd_uid=(\d+)/)?.[1];
     const u = id && one('SELECT * FROM users WHERE id=?', Number(id));
-    if (!u || u.status !== 'active' || !has(req, 'cd_user', scope(u))) fail(401, 'Sign in required');
+    if (!u || u.status !== 'active' || !has(req, 'cd_user', scope(u) + '|' + sidOf(req)) || !one('SELECT 1 AS x FROM sessions WHERE id=? AND uid=?', sidOf(req), u.id)) fail(401, 'Sign in required');
     return u;
   }
   const hashPw = p => {
@@ -199,7 +207,13 @@ module.exports = (app, c) => {
     session(req, res, u);
     res.json({ ok: true });
   });
-  app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
+  app.get('/api/sessions', (req, res) => { const u = me(req); res.json(all('SELECT id,agent,ip,at FROM sessions WHERE uid=? AND at>? ORDER BY at DESC', u.id, Date.now() - 12 * 36e5).map(x => ({ ...x, current: x.id === sidOf(req) }))); });
+  app.post('/api/sessions/end', (req, res) => {
+    const u = me(req);
+    if (req.body.id) run('DELETE FROM sessions WHERE uid=? AND id=?', u.id, String(req.body.id)); else run('DELETE FROM sessions WHERE uid=?', u.id);
+    res.json({ ok: true });
+  });
+  app.post('/api/signout', (req, res) => (run('DELETE FROM sessions WHERE id=?', sidOf(req)), res) && res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
   app.get('/api/me', async (req, res) => {
     const u = me(req);
     const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
@@ -207,7 +221,7 @@ module.exports = (app, c) => {
       requests: all("SELECT o.box, o.name, x.name AS who FROM origin o JOIN users x ON x.id=CAST(o.box AS INTEGER) WHERE o.approver=? AND o.status='pending'", u.id) };
     res.json({ approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
       sharedQuota: Number(process.env.SHARED_QUOTA_GB || 100), bin: all("SELECT id,box,name,at,size FROM bin WHERE uid=? ORDER BY at DESC", u.id),
-      links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
+      links: all('SELECT id,name,folder,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
 
   // Uploads: same offset protocol as version 1.
@@ -346,6 +360,7 @@ module.exports = (app, c) => {
   app.get('/d/f/:id', async (req, res) => {
     const l = link(req);
     if (!unlocked(req, l)) fail(401, 'Locked. Open the link page first.');
+    if (!req.get('range')) run('INSERT INTO activity VALUES(?,?,?,?)', l.uid, req.query.name ? safeName(req.query.name) : l.name, 'Public link', Date.now());
     if (!l.folder) { countDownload(req, res, l, 'links'); return send(res, l.uid, l.name); }
     const inside = await folderFiles(l);
     if (req.query.name) {
@@ -453,11 +468,14 @@ module.exports = (app, c) => {
   });
   app.get('/api/admin', admin, async (req, res) => {
     const users = all('SELECT id,name,status,quota,exe,email,verified,dummy FROM users ORDER BY status DESC, name');
-    for (const u of users) u.files = await list(u.id);
+    for (const u of users) {
+      const mine = await list(u.id);
+      u.used = mine.reduce((n, f) => n + f.size, 0); u.files = mine.filter(f => isShared(u.id, f.name));
+    }
     const st = await fsp.statfs(SHARES);
-    res.json({ hold: social.held(), holdWarnGB: Number(process.env.HOLD_WARN_GB || 20), disk: { free: st.bavail * st.bsize, total: st.blocks * st.bsize }, bin: all('SELECT id,box,name,at,size FROM bin ORDER BY at DESC'), base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
+    res.json({ hold: social.held(), holdWarnGB: Number(process.env.HOLD_WARN_GB || 20), disk: { free: st.bavail * st.bsize, total: st.blocks * st.bsize }, bin: [], base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
       links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
-      audit: all('SELECT at,who,name,box,size FROM audit ORDER BY at DESC LIMIT 500'),
+      audit: all("SELECT at,who,name,box,size FROM audit WHERE box<>'private' ORDER BY at DESC LIMIT 500"),
       old: all('SELECT id,title FROM shares ORDER BY created DESC') });
   });
   app.post('/api/users/:id', admin, async (req, res) => {
@@ -491,14 +509,15 @@ module.exports = (app, c) => {
     run("INSERT INTO users(name,pw,status,quota,verified,dummy) VALUES(?,?,'active',5,1,1)", name, pw);
     res.json({ ok: true });
   });
-  const adminBox = v => v === 'shared' ? 'shared' : String(Number(v));
-  app.get('/api/admin/file', admin, (req, res) => send(res, adminBox(req.query.box), safeName(req.query.name)));
+  const isShared = (uid, name) => !!db.prepare("SELECT 1 AS x FROM grants_ WHERE owner=? AND name=? AND (target='all' OR target LIKE 'g:%')").get(Number(uid), name);
+  const adminBox = (v, name) => isShared(v, safeName(name)) ? String(Number(v)) : fail(403, 'That file is private');
+  app.get('/api/admin/file', admin, (req, res) => send(res, adminBox(req.query.box, req.query.name), safeName(req.query.name)));
   app.post('/api/admin/note', admin, (req, res) => {
-    run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', adminBox(req.body.box), safeName(req.body.name), String(req.body.note || '').slice(0, 500));
+    run('INSERT OR REPLACE INTO notes VALUES(?,?,?)', adminBox(req.body.box, req.body.name), safeName(req.body.name), String(req.body.note || '').slice(0, 500));
     res.json({ ok: true });
   });
   app.delete('/api/admin/file', admin, async (req, res) => {
-    await remove(req.query.box === 'shared' ? 'shared' : Number(req.query.box), safeName(req.query.name)); res.json({ ok: true });
+    await remove(Number(adminBox(req.query.box, req.query.name)), safeName(req.query.name)); res.json({ ok: true });
   });
   app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
   app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });

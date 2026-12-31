@@ -10,6 +10,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
   try { db.exec('ALTER TABLE msgs ADD url TEXT'); } catch {}
   const giphyKey = () => db.prepare("SELECT val FROM settings WHERE key='giphy'").get()?.val || '';
   db.exec('CREATE TABLE IF NOT EXISTS notifs(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, text TEXT, owner INTEGER, name TEXT, target TEXT, at INTEGER, seen INTEGER DEFAULT 0)');
+  db.exec('CREATE TABLE IF NOT EXISTS activity(owner INTEGER, name TEXT, who TEXT, at INTEGER)');
   const holdDir = path.join(SHARES, '_hold');
   const describe = t => t === 'all' ? 'Everyone' : t[0] === 'g' ? 'group ' + (one('SELECT name FROM groups_ WHERE id=?', Number(t.slice(2)))?.name || '?')
     : one('SELECT name FROM users WHERE id=?', Number(t.slice(2)))?.name || '?';
@@ -47,6 +48,14 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     }
     res.json({ people: people.filter(p => p.id !== u.id && visible(u.id, p.id)), groups, mine, shared: [...shared.values()] });
   });
+  // Removes access only, never the file. No target means stop sharing it with everyone listed.
+  app.post('/api/unshare', (req, res) => {
+    const u = me(req), name = safeName(req.body.name), target = String(req.body.target || '');
+    if (target) run('DELETE FROM grants_ WHERE owner=? AND name=? AND target=?', u.id, name, target);
+    else run('DELETE FROM grants_ WHERE owner=? AND name=?', u.id, name);
+    for (const l of listeners) l.write('data: new\n\n');
+    res.json({ ok: true });
+  });
   app.post('/api/share', (req, res) => {
     const u = me(req), name = safeName(req.body.name);
     if (size(u.id, name) === null) fail(404, 'File not found');
@@ -73,6 +82,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     const ok = one("SELECT 1 AS x FROM users WHERE id=? AND status='active'", owner)
       && all('SELECT * FROM grants_ WHERE owner=? AND name=?', owner, name).some(s => mayOpen(u.id, s));
     if (!ok) fail(404, 'This file is not shared with you');
+    if (req.query.dl && !req.get('range')) run('INSERT INTO activity VALUES(?,?,?,?)', owner, name, u.name, Date.now());
     send(res, owner, name);
   });
   app.post('/api/groups', (req, res) => {
@@ -373,6 +383,8 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     } else run('UPDATE notifs SET seen=1 WHERE uid=? AND id=?', u.id, Number(req.body.id));
     res.json({ ok: true });
   });
+
+  app.get('/api/activity', (req, res) => res.json(all('SELECT name,who,at FROM activity WHERE owner=? AND at>? ORDER BY at DESC LIMIT 100', me(req).id, Date.now() - 90 * 864e5)));
 
   return { hold, held, forgetFile: (owner, name) => run('DELETE FROM grants_ WHERE owner=? AND name=?', owner, name),
     forgetShares: uid => { forgetChat(uid); run('DELETE FROM grants_ WHERE owner=?', uid); },

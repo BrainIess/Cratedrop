@@ -20,7 +20,7 @@ COPY server.js users.js social.js auth.js ./
 COPY --from=winapp /out/CrateDrop.exe ./dist/
 COPY public ./public
 COPY --from=icons /out/ ./public/
-RUN mkdir -p /data/db /data/shares && chown -R node:node /data
+RUN mkdir -p /data/db /data/shares /data/backups && chown -R node:node /data
 USER node
 EXPOSE 8080
 CMD ["node", "server.js"]

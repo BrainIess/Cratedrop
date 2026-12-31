@@ -307,12 +307,13 @@ async function home() {
       section('My public links', !me.links.length && h('small', { textContent: 'No links yet. Press Public link on one of your files.' }), ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
         copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); }))))],
     shared: () => [groupSection(social, me, 'shared')],
+    mine: () => [sharedByMe(social, me), activitySection()],
     groups: () => [groupSection(social, me, 'groups')],
     bin: () => [binSection(me.bin, '/api/bin/', home)]
   };
-  const names = { files: 'My files' + (asks.length ? ` (${asks.length})` : ''), shared: 'Shared with me', groups: 'Groups' + (social.groups.some(g => !g.joined) ? ' (invite)' : ''), bin: 'Recycle bin' };
+  const names = { files: 'My files' + (asks.length ? ` (${asks.length})` : ''), shared: 'Shared with me', mine: 'Shared by me', groups: 'Groups' + (social.groups.some(g => !g.joined) ? ' (invite)' : ''), bin: 'Recycle bin' };
   const tabs = h('nav', { className: 'bar' }, ...Object.entries(names).map(([key, label]) => h('button', { className: 'folder' + (homeTab === key ? ' on' : ''), textContent: label, onclick: () => { homeTab = key; home(); } })));
-  app.replaceChildren(...[guide(), tabs, panel, ...pages[homeTab]()].filter(Boolean));
+  app.replaceChildren(...[guide(), searchAll(social, me), tabs, panel, ...pages[homeTab]()].filter(Boolean));
 }
 
 let adminFind = '';
@@ -355,7 +356,7 @@ async function adminPage() {
   const pending = d.users.filter(u => u.status === 'pending').length;
   const all = [...d.shared, ...d.users.flatMap(u => u.files)];
   app.replaceChildren(
-    section('Admin', h('small', { textContent: `${d.users.length} accounts, ${pending} waiting for approval, ${total(all)} stored, ${size(d.disk.free)} free of ${size(d.disk.total)} on the drive` }),
+    section('Admin', h('small', { textContent: `${d.users.length} accounts, ${pending} waiting for approval, ${size(d.users.reduce((n, u) => n + u.used, 0))} stored, ${size(d.disk.free)} free of ${size(d.disk.total)} on the drive` }),
       btn('Create invite link', async () => {
         const url = (d.base || location.origin) + '/join/' + (await post('/api/invites')).token;
         invite.textContent = url; prompt('Single use, expires in 7 days', url);
@@ -370,7 +371,7 @@ async function adminPage() {
         const keep = confirm('Also move their unshared private files to the holding area?\n\nOK moves them there. Cancel deletes them permanently.');
         await act(del(`/api/users/${u.id}?files=${keep ? 'hold' : 'delete'}`));
       }),
-      h('small', { textContent: `${total(u.files)} of ${u.quota} GB used` + (u.email ? `, ${u.email}${u.verified ? '' : ' (not confirmed)'}` : '') }),
+      h('small', { textContent: `${size(u.used)} of ${u.quota} GB used. Private files are hidden.` + (u.email ? `, ${u.email}${u.verified ? '' : ' (not confirmed)'}` : '') }),
       h('div', { className: 'bar' },
         btn(u.status === 'active' ? 'Disable' : 'Approve', () => set(u, { status: u.status === 'active' ? 'disabled' : 'active' }), ''),
         u.status === 'pending' && btn('Reject', () => act(del('/api/users/' + u.id))),
@@ -380,7 +381,7 @@ async function adminPage() {
       ...u.files.map(f => fileRow(u.id, f, u.name)))),
     signinAdmin(), chatAdmin(),
     holdingSection(d.hold, d.holdWarnGB),
-    binSection(d.bin, '/api/admin/bin/', adminPage),
+    backupSection(),
     section('Public links', ...d.links.map(l => track(row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
       btn('Revoke', () => act(del('/api/admin/link/' + l.id)))), l.name, l.owner))),
     section('Upload audit log', ...d.audit.map(x => track(row(`${x.who}: ${x.name}`, h('small', { textContent: `${x.box}, ${size(x.size)}, ${new Date(x.at).toLocaleString()}` })), x.who, x.name, x.box))),
@@ -433,7 +434,7 @@ function settings(me) {
     form(me.email ? 'Change email: ' + me.email : 'Add email', [['email', 'New email', 'email'], ['password', 'Current password', 'password']], 'Send confirmation',
       async v => { await post('/api/email', v); sent(); }),
     section('Sound', mute),
-    profileSection(), securitySection(),
+    profileSection(), securitySection(), devicesSection(),
     section('Help', btn('Show quick guide', async () => { localStorage.removeItem('cd_guide'); home(); })),
     section('Install on your device', h('p', { textContent: 'iPhone or iPad: open this site in Safari, press Share, then Add to Home Screen. Android or computer: use Install app, or your browser menu.' })),
     section('Signed in as ' + me.name,

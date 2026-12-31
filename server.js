@@ -194,6 +194,40 @@ app.put('/api/s/:id/upload', async (req, res) => {
 
 require('./users')(app, { db, SHARES, fail, admin, grant, has, limit, safeName, unlocked, countDownload });
 app.delete('/api/s/:id/upload', async (req, res) => { await fsp.rm((await target(req)).part, { force: true }); res.json({ ok: true }); });
+// Finished files never change, so only new ones are copied. The mirror drops files you delete, so deletion stays real.
+const BACKUP = path.join(DATA, 'backups'), stamp = () => path.join(BACKUP, 'last.txt');
+let backingUp = false;
+const walk = async (dir, at = '') => (await Promise.all((await fsp.readdir(path.join(dir, at), { withFileTypes: true }).catch(() => []))
+  .filter(e => e.name !== '.part').map(e => e.isDirectory() ? walk(dir, path.join(at, e.name)) : [path.join(at, e.name)]))).flat();
+async function backup() {
+  if (backingUp) return;
+  backingUp = true;
+  try {
+    const dbs = path.join(BACKUP, 'db'), copy = path.join(BACKUP, 'files');
+    await fsp.mkdir(dbs, { recursive: true });
+    const snapshot = path.join(dbs, `cratedrop-${new Date().toISOString().slice(0, 10)}.sqlite`);
+    await fsp.rm(snapshot, { force: true });
+    db.prepare('VACUUM INTO ?').run(snapshot);
+    for (const old of (await fsp.readdir(dbs)).sort().slice(0, -14)) await fsp.rm(path.join(dbs, old));
+    const now = await walk(SHARES);
+    for (const f of now) {
+      const from = await fsp.stat(path.join(SHARES, f)).catch(() => null), to = await fsp.stat(path.join(copy, f)).catch(() => null);
+      if (!from || (to && to.size === from.size && Math.abs(to.mtimeMs - from.mtimeMs) < 2000)) continue;
+      await fsp.mkdir(path.dirname(path.join(copy, f)), { recursive: true });
+      await fsp.copyFile(path.join(SHARES, f), path.join(copy, f));
+      await fsp.utimes(path.join(copy, f), from.atime, from.mtime);
+    }
+    const keep = new Set(now);
+    if (now.length) for (const f of await walk(copy)) if (!keep.has(f)) await fsp.rm(path.join(copy, f)); // an empty source never wipes the backup
+    await fsp.writeFile(stamp(), `OK ${new Date().toISOString()} ${now.length} files`);
+  } catch (e) {
+    console.error('Backup failed:', e.message);
+    await fsp.writeFile(stamp(), `FAILED ${new Date().toISOString()} ${e.message}`).catch(() => {});
+  } finally { backingUp = false; }
+}
+setInterval(async () => { const s = await fsp.stat(stamp()).catch(() => null); if (!s || Date.now() - s.mtimeMs > 864e5) backup(); }, 36e5).unref();
+app.get('/api/admin/backup', admin, async (req, res) => res.json({ running: backingUp, last: await fsp.readFile(stamp(), 'utf8').catch(() => 'Never') }));
+app.post('/api/admin/backup', admin, (req, res) => { backup(); res.json({ ok: true }); });
 app.get('/s/:id', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use((err, req, res, next) => {
   if (res.headersSent) return res.destroy();

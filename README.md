@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.svg" alt="CrateDrop" width="720"></p>
 
-# CrateDrop (v1.3.0)
+# CrateDrop (v1.4.0)
 
 Self-hosted file sharing and chat for friends, family and small teams. Beta software: back up your data and test before relying on it.
 
@@ -13,6 +13,8 @@ Self-hosted file sharing and chat for friends, family and small teams. Beta soft
 
 - Folder links with a folder view and ZIP download. A folder link is live: files added to the folder later are included.
 - Notification bell for chats, shared files and link requests.
+
+- A "Shared by me" tab to review and remove your shares and public links.
 
 ## Install
 1. Install Docker (Docker Desktop on Windows).
@@ -32,7 +34,7 @@ In Nginx Proxy Manager, forward to `host.docker.internal:2118` and add under Adv
 ## Security
 - Never forward port 2119 on your router. It is for your local network or VPN.
 - Uploads are not virus scanned.
-- Chat is not end-to-end encrypted. The admin panel can list and download users' files, including private ones.
+- Chat is not end-to-end encrypted. The admin panel hides private files, but whoever runs the server can still read the disk and reset passwords.
 - Whoever runs the server can read the database, including sign-in provider secrets. Protect your backups.
 
 ## Optional settings

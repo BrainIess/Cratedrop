@@ -38,12 +38,22 @@ function sharedRow(f) {
   return h('div', { className: 'row' }, preview(url, f), h('span', { textContent: f.name }),
     h('small', { textContent: `${size(f.size)} from ${f.who}` }), f.note && h('small', { textContent: f.note }), f.from && h('small', { textContent: 'uploaded by ' + f.from }),
     btn('Save to my files', async () => { await post('/api/save', { owner: f.owner, name: f.name }); home(); }),
-    h('a', { className: 'btn', href: url, textContent: 'Download' }));
+    h('a', { className: 'btn', href: url + '&dl=1', textContent: 'Download' }));
 }
 function groupSection(social, me, tab) {
   const act = (g, body) => async () => { await post('/api/groups/' + g.id, body); home(); };
   const filesFor = test => social.shared.filter(f => f.to.some(test));
-  const fileDrop = (key, list) => drop(key, `Files (${list.length})`, ...list.map(sharedRow), !list.length && h('small', { textContent: 'No files from others yet.' }));
+  const ownRow = (f, target) => {
+    const url = `/d/box/me?name=${encodeURIComponent(f.name)}`;
+    return h('div', { className: 'row' }, preview(url, f), h('span', { textContent: f.name }), h('small', { className: 'tag', textContent: 'Your file' }),
+      h('small', { textContent: size(f.size) }), btn('Unshare', async () => { await post('/api/unshare', { name: f.name, target }); home(); }),
+      h('a', { className: 'btn', href: url, textContent: 'Download' }));
+  };
+  const fileDrop = (key, list, target) => {
+    const own = target ? me.files.filter(f => social.mine[f.name]?.some(t => t.target === target)) : [];
+    const count = list.length + own.length;
+    return drop(key, `Files (${count})`, ...own.map(f => ownRow(f, target)), ...list.map(sharedRow), !count && h('small', { textContent: 'No files yet.' }));
+  };
   const card = g => {
     if (!g.joined) return h('div', { className: 'group-box' }, row(`Invited to ${g.name}`, btn('Accept', act(g, { action: 'accept' }), ''), btn('Decline', act(g, { action: 'leave' }))));
     const boss = g.admin === me.id, others = social.people.filter(p => !g.members.some(m => m.id === p.id));
@@ -59,21 +69,41 @@ function groupSection(social, me, tab) {
         h('div', { className: 'bar' },
           btn('Leave group', async () => { if (confirm(`Leave ${g.name}? Your files shared there will be unshared.`)) await act(g, { action: 'leave' })(); }),
           boss && btn('Delete group', async () => { if (confirm(`Delete ${g.name}? Deleting a group unshares its files. Members keep them.`)) await act(g, { action: 'delete' })(); }))),
-      fileDrop('f' + g.id, filesFor(t => t === 'g:' + g.id)));
+      fileDrop('f' + g.id, filesFor(t => t === 'g:' + g.id), 'g:' + g.id));
   };
-  const plain = (key, title, list) => h('div', { className: 'group-box' }, h('h3', { textContent: title }), fileDrop(key, list));
+  const plain = (key, title, list, target) => h('div', { className: 'group-box' }, h('h3', { textContent: title }), fileDrop(key, list, target));
   const newGroup = btn('New group', async () => { const name = prompt('Group name'); if (name) { await post('/api/groups', { name }); home(); } });
-  if (tab === 'shared') return section('Shared with me', plain('direct', 'Sent straight to me', filesFor(t => t.startsWith('u:'))), plain('all', 'Shared with everyone', filesFor(t => t === 'all')));
+  if (tab === 'shared') return section('Shared with me', plain('direct', 'Sent straight to me', filesFor(t => t.startsWith('u:'))), plain('all', 'Shared with everyone', filesFor(t => t === 'all'), 'all'));
   const current = social.groups.find(g => g.id === groupTab) || social.groups[0];
   return section('Groups', newGroup, h('div', { className: 'bar' }, ...social.groups.map(g => h('button', { className: 'folder' + (g === current ? ' on' : ''),
     textContent: g.name + (g.joined ? '' : ' (invite)'), onclick: () => { groupTab = g.id; home(); } }))),
     current ? card(current) : h('small', { textContent: 'You are not in any groups yet.' }));
+}
+// Everything you are sharing, and where, in one place.
+function sharedByMe(social, me) {
+  const linked = me.links.filter(l => !l.folder), names = [...new Set([...Object.keys(social.mine), ...linked.map(l => l.name)])].sort();
+  const chip = (label, remove) => h('span', { className: 'tag' }, label + ' ', h('button', { className: 'quiet x', textContent: '✕', ariaLabel: 'Stop sharing with ' + label, onclick: async () => {
+    try { await remove(); home(); } catch (e) { alert(e.message); } } }));
+  const linkChip = l => chip(l.folder ? 'folder link' : 'public link', () => del('/api/links/' + l.id));
+  return section('Shared by me', !names.length && !me.links.some(l => l.folder) && h('small', { textContent: 'You are not sharing anything.' }),
+    ...names.map(name => {
+      const to = social.mine[name] || [], links = linked.filter(l => l.name === name);
+      return row(name, ...to.map(t => chip(t.label, () => post('/api/unshare', { name, target: t.target }))), ...links.map(linkChip),
+        btn('Stop sharing', async () => {
+          if (!confirm(`Stop sharing ${name} everywhere? The file stays in My files. Anyone who saved a copy keeps it.`)) return;
+          await post('/api/unshare', { name });
+          for (const l of links) await del('/api/links/' + l.id);
+          home();
+        }));
+    }),
+    ...me.links.filter(l => l.folder).map(l => row('📁 ' + l.name, linkChip(l))));
 }
 function guide() {
   let seen; try { seen = localStorage.getItem('cd_guide'); } catch {}
   if (seen) return false;
   const tips = ['Drop files onto My files to upload. Add a note while they upload.', 'Drag files onto a folder card, or tick them and press Move to folder.',
     'Share sends a file to a person, group or everyone without copying it. Public link is for people without an account.',
+    'Shared by me lists what you are sharing and where. Removing a share never deletes your file.',
     'The bell shows new chats and files shared with you. Folder links let people download one file or everything as a ZIP.',
     'Create a group under the Groups tab, where each group has its own members and files. Invited people choose to accept. Deleting a group unshares its files. Members keep them.',
     'Save to my files keeps your own copy of something shared with you, even if the uploader later deletes theirs.', 'Hover over a picture or 3D tile to preview it.',
@@ -291,4 +321,33 @@ function chatAdmin() {
   };
   fill().catch(() => {});
   return el;
+}
+function activitySection() {
+  const box = h('div', { className: 'dropbody' });
+  api('/api/activity').then(list => box.append(...(list.length ? list.map(x => row(x.name, h('small', { textContent: `${x.who}, ${ago(x.at)}` }))) : [h('small', { textContent: 'No downloads recorded yet.' })])));
+  return section('Recent downloads of your files', box);
+}
+function searchAll(social, me) {
+  const out = h('div', { className: 'dropbody' });
+  const q = h('input', { type: 'search', placeholder: 'Search everything', oninput: () => {
+    const term = q.value.trim().toLowerCase(), has = f => [f.name, f.note, f.tags, f.folder, f.who].join(' ').toLowerCase().includes(term);
+    const hit = (f, where, url) => row(f.name, h('small', { textContent: where }), h('a', { className: 'btn', href: url, textContent: 'Download' }));
+    out.replaceChildren(...(term ? [...me.files.filter(has).map(f => hit(f, 'My files', `/d/box/me?name=${encodeURIComponent(f.name)}`)),
+      ...social.shared.filter(has).map(f => hit(f, `${f.who}, ${f.via.join(', ')}`, `/d/s?owner=${f.owner}&name=${encodeURIComponent(f.name)}&dl=1`))] : []));
+  } });
+  return h('div', {}, q, out);
+}
+function devicesSection() {
+  const box = h('div', { className: 'card' });
+  const end = id => async () => { await post('/api/sessions/end', { id }); id ? fill() : location.reload(); };
+  const fill = async () => box.replaceChildren(...(await api('/api/sessions')).map(x => row(x.agent.slice(0, 90), h('small', { textContent: `${x.ip}, ${ago(x.at)}${x.current ? ', this device' : ''}` }), !x.current && btn('Sign out', end(x.id)))),
+    btn('Sign out everywhere', end()));
+  fill().catch(() => {});
+  return section('Signed-in devices', box);
+}
+function backupSection() {
+  const state = h('small');
+  const fill = async () => { const b = await api('/api/admin/backup'); state.textContent = b.running ? 'Backing up now…' : 'Last backup: ' + b.last; if (b.running) setTimeout(fill, 3000); };
+  fill().catch(() => {});
+  return section('Backups', state, h('small', { textContent: 'Runs daily. Set BACKUP_DIR to a different drive.' }), btn('Back up now', async () => { await post('/api/admin/backup'); fill(); }));
 }

@@ -9,5 +9,6 @@ services:
     volumes:
       - db:/data/db                                # named volume: SQLite is safer off NTFS mounts
       - "${SHARES_DIR:-./data/shares}:/data/shares"
+      - "${BACKUP_DIR:-./data/backups}:/data/backups"
 volumes:
   db:

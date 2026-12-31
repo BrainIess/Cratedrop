@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.0
+- Daily backups, signed-in devices, download activity and search across everything.
+- The admin panel no longer shows private files.
+
+## v1.3.1
+- Group and Everyone lists show your own files, marked "Your file", with Unshare.
+- New "Shared by me" tab to see and remove what you are sharing.
+
 ## v1.3.0
 - Folder links open a folder view with single downloads and Download all as ZIP.
 - Notification bell for chats, shared files, group files and link requests.

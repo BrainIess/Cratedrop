@@ -56,3 +56,4 @@ dialog{background:var(--bg);color:var(--ink);border:1px solid var(--accent);bord
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:#22c55e;border:2px solid #fff;margin-left:.3rem;vertical-align:middle}
 .lightbox{width:auto;max-width:94vw;max-height:94vh}.lightbox img{display:block;max-width:88vw;max-height:78vh}.lightbox canvas{width:min(84vw,70vh);height:min(84vw,70vh);touch-action:none;cursor:grab}
 .lightbox .bar{justify-content:space-between;align-items:center;margin-bottom:.5rem}.close{min-width:44px}
+.x{min-height:28px;padding:0 .4rem;border:0}
