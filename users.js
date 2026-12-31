@@ -61,6 +61,19 @@ module.exports = (app, c) => {
       body: JSON.stringify({ content: text.slice(0, 500), allowed_mentions: { parse: [] } }) }).catch(e => console.error('Discord failed:', e.message));
     if (to && mailer) mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject: 'CrateDrop alert', text }).catch(e => console.error('Email failed:', e.message));
   }
+  let social, auth;
+  const session = (req, res, u) => {
+    grant(req, res, 'cd_user', scope(u));
+    run('UPDATE users SET prev=seen, seen=? WHERE id=?', Date.now(), u.id);
+    res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
+  };
+  db.exec('CREATE TABLE IF NOT EXISTS origin(box TEXT, name TEXT, uploader TEXT, PRIMARY KEY(box,name))');
+  const originOf = (box, name) => db.prepare('SELECT uploader FROM origin WHERE box=? AND name=?').get(String(box), name)?.uploader || '';
+  try { db.exec('ALTER TABLE users ADD dummy INTEGER DEFAULT 0'); } catch {}
+  for (const col of ['approver INTEGER', 'status TEXT']) try { db.exec('ALTER TABLE origin ADD ' + col); } catch {}
+  try { db.exec('ALTER TABLE links ADD folder TEXT'); } catch {}
+  const tell = (uid, text) => db.prepare("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)").run(uid, text, Date.now());
+  const blocked = (uid, name) => !!db.prepare("SELECT 1 AS x FROM origin o JOIN users a ON a.id=o.approver WHERE o.box=? AND o.name=? AND IFNULL(o.status,'')<>'approved'").get(String(uid), name);
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -72,7 +85,7 @@ module.exports = (app, c) => {
     prepare(box);
     const out = [];
     for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
-      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), ...metaOf(box, f.name), ...await fsp.stat(path.join(folder(box), f.name)).then(s => ({ size: s.size, at: s.mtimeMs })) });
+      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), from: originOf(box, f.name), ...metaOf(box, f.name), ...await fsp.stat(path.join(folder(box), f.name)).then(s => ({ size: s.size, at: s.mtimeMs })) });
     return out;
   }
   const sharedList = async () => (await list('shared')).map(f => ({ ...f,
@@ -177,19 +190,22 @@ module.exports = (app, c) => {
     const name = String(req.body.name || '').trim();
     limit(`in|${req.ip}`, 20); limit(`in|${req.ip}|${name.toLowerCase()}`, 6);
     const u = one('SELECT * FROM users WHERE name=?', name);
+    if (u?.dummy) limit('dummy|' + u.id, 30); // short passwords: cap guesses from all addresses together
     if (!await bcrypt.compare(String(req.body.password || ''), u?.pw || dummy) || !u) fail(401, 'Wrong username or password');
     if (!u.verified && mailer) { sendLink(u.id, 'confirm', u.email); fail(403, 'Confirm your email first. We have sent a new link.'); }
     if (u.status !== 'active') fail(403, u.status === 'pending' ? 'Waiting for approval' : 'Account disabled');
-    grant(req, res, 'cd_user', scope(u));
-    run('UPDATE users SET prev=seen, seen=? WHERE id=?', Date.now(), u.id);
-    res.cookie('cd_uid', String(u.id), { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 12 * 36e5 });
+    const step = auth.step(u, req.body.code);
+    if (step) return res.json(step);
+    session(req, res, u);
     res.json({ ok: true });
   });
   app.post('/api/signout', (req, res) => res.clearCookie('cd_user').clearCookie('cd_uid').json({ ok: true }));
   app.get('/api/me', async (req, res) => {
     const u = me(req);
     const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
-    res.json({ folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
+    const approvals = { mine: all('SELECT name,status FROM origin WHERE box=? AND approver IS NOT NULL', String(u.id)),
+      requests: all("SELECT o.box, o.name, x.name AS who FROM origin o JOIN users x ON x.id=CAST(o.box AS INTEGER) WHERE o.approver=? AND o.status='pending'", u.id) };
+    res.json({ approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
       sharedQuota: Number(process.env.SHARED_QUOTA_GB || 100), bin: all("SELECT id,box,name,at,size FROM bin WHERE uid=? ORDER BY at DESC", u.id),
       links: all('SELECT id,name,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
@@ -198,6 +214,7 @@ module.exports = (app, c) => {
   const busy = new Set();
   async function target(req) {
     const u = me(req), shared = req.params.box === 'shared', box = shared ? 'shared' : u.id;
+    if (shared) fail(410, 'The shared bucket has been replaced. Upload to My files, then press Share.');
     prepare(box);
     const name = safeName(req.query.name), size = Number(req.query.size);
     if (!Number.isSafeInteger(size) || size < 0) fail(400, 'Bad size');
@@ -230,7 +247,7 @@ module.exports = (app, c) => {
       await pipeline(req, async function* (src) {
         for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
       }, fs.createWriteStream(t.part, { flags: 'a' }));
-      if (got === t.size) { await fsp.rename(t.part, t.final); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); if (t.shared) notify(`CrateDrop: ${t.u.name} added ${t.name} to the shared bucket.`); }
+      if (got === t.size) { await fsp.rename(t.part, t.final); run('DELETE FROM origin WHERE box=? AND name=?', String(t.shared ? 'shared' : t.u.id), t.name); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); if (t.shared) notify(`CrateDrop: ${t.u.name} added ${t.name} to the shared bucket.`); }
       res.json({ offset: got });
     } finally { busy.delete(t.final); }
   });
@@ -240,10 +257,11 @@ module.exports = (app, c) => {
   app.get('/d/box/:box', (req, res) => { const u = me(req); send(res, req.params.box === 'shared' ? 'shared' : u.id, safeName(req.query.name)); });
   async function remove(box, name) {
     await trash(box, name);
+    if (box !== 'shared') social.forgetFile(Number(box), name);
     run('DELETE FROM notes WHERE box=? AND name=?', String(box), name);
     run('DELETE FROM meta WHERE box=? AND name=?', String(box), name);
     if (box === 'shared') run('DELETE FROM shared WHERE name=?', name);
-    else run('DELETE FROM links WHERE uid=? AND name=?', box, name);
+    else run('DELETE FROM links WHERE uid=? AND name=? AND folder IS NULL', box, name);
   }
   app.delete('/api/up/:box', async (req, res) => {
     if (req.query.part) { // cancelled upload: discard the partial file
@@ -257,12 +275,48 @@ module.exports = (app, c) => {
     await remove(shared ? 'shared' : u.id, name); res.json({ ok: true });
   });
 
+  app.post('/api/approvals', (req, res) => {
+    if (String(Number(req.body.box)) === String(req.body.box)) tell(Number(req.body.box), `${me(req).name} ${req.body.ok ? 'approved' : 'declined'} a public link for ${String(req.body.name).slice(0, 200)}`);
+    run("UPDATE origin SET status=? WHERE box=? AND name=? AND approver=? AND status='pending'", req.body.ok ? 'approved' : 'denied', String(req.body.box), String(req.body.name), me(req).id);
+    res.json({ ok: true });
+  });
+  const folderFiles = async l => (await list(l.uid)).filter(f => f.folder === l.folder && (l.exe || !PROGRAM.test(f.name)) && !blocked(l.uid, f.name));
+  async function folderLink(req, res) {
+    const u = me(req), b = req.body, wanted = String(b.folder).slice(0, 60);
+    const inside = (await list(u.id)).filter(f => f.folder === wanted);
+    if (!inside.length) fail(404, 'That folder is empty');
+    if (!u.exe && inside.some(f => PROGRAM.test(f.name))) fail(403, 'This folder holds programs. Ask the admin to allow public program links.');
+    const waiting = inside.filter(f => blocked(u.id, f.name));
+    if (waiting.length) {
+      for (const f of waiting) {
+        const o = one('SELECT * FROM origin WHERE box=? AND name=?', String(u.id), f.name);
+        if (o.status) continue;
+        tell(o.approver, `${u.name} wants a public link for ${f.name}`);
+        run("UPDATE origin SET status='pending' WHERE box=? AND name=?", String(u.id), f.name);
+      }
+      fail(403, 'Some files in this folder need their uploader to approve a public link first. Requests have been sent.');
+    }
+    const pw = b.password ? String(b.password) : '';
+    if (pw && (pw.length < 4 || Buffer.byteLength(pw) > 72)) fail(400, 'Link password must be 4 to 72 characters');
+    const id = random();
+    run('INSERT INTO links(id,uid,name,folder,pw,expires,max) VALUES(?,?,?,?,?,?,?)', id, u.id, wanted, wanted,
+      pw ? await bcrypt.hash(pw, 12) : null, Date.parse(b.expires) || null, Math.max(0, parseInt(b.max) || 0) || null);
+    res.json({ id });
+  }
   app.post('/api/links', async (req, res) => {
+    if (req.body.folder) return folderLink(req, res);
     const u = me(req), b = req.body, name = safeName(b.name), file = path.join(folder(u.id), name);
     if (!await stat(file)) fail(404, 'File not found');
     if (PROGRAM.test(name) && !u.exe) fail(403, 'Ask the admin to allow public program links');
     const pw = b.password ? String(b.password) : '';
     if (pw && (pw.length < 4 || Buffer.byteLength(pw) > 72)) fail(400, 'Link password must be 4 to 72 characters');
+    const o = one('SELECT * FROM origin WHERE box=? AND name=?', String(u.id), name);
+    if (o?.approver && o.status !== 'approved' && one('SELECT 1 AS x FROM users WHERE id=?', o.approver)) {
+      if (o.status === 'denied') fail(403, o.uploader + ' declined a public link for this file');
+      if (o.status !== 'pending') tell(o.approver, `${u.name} wants a public link for ${name}`);
+      run("UPDATE origin SET status='pending' WHERE box=? AND name=?", String(u.id), name);
+      fail(403, `${o.uploader} needs to approve this first. A request has been sent.`);
+    }
     const hash = crypto.createHash('sha256');
     for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
     const id = random();
@@ -273,7 +327,7 @@ module.exports = (app, c) => {
   app.delete('/api/links/:id', (req, res) => { run('DELETE FROM links WHERE id=? AND uid=?', req.params.id, me(req).id); res.json({ ok: true }); });
   function link(req) {
     const l = one(`SELECT l.*, u.name AS owner, u.status, u.exe FROM links l JOIN users u ON u.id=l.uid WHERE l.id=?`, req.params.id);
-    if (!l || l.status !== 'active' || (l.expires && l.expires < Date.now()) || (PROGRAM.test(l.name) && !l.exe))
+    if (!l || l.status !== 'active' || (l.expires && l.expires < Date.now()) || (!l.folder && PROGRAM.test(l.name) && !l.exe))
       fail(404, 'This link does not exist or has expired.');
     return l;
   }
@@ -286,12 +340,27 @@ module.exports = (app, c) => {
   app.get('/api/f/:id', async (req, res) => {
     const l = link(req);
     if (!unlocked(req, l)) return res.status(401).json({ locked: true });
+    if (l.folder) return res.json({ name: l.folder, folder: true, owner: l.owner, files: (await folderFiles(l)).map(f => ({ name: f.name, size: f.size, note: f.note })) });
     res.json({ note: noteOf(l.uid, l.name), name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
   });
-  app.get('/d/f/:id', (req, res) => {
+  app.get('/d/f/:id', async (req, res) => {
     const l = link(req);
     if (!unlocked(req, l)) fail(401, 'Locked. Open the link page first.');
-    countDownload(req, res, l, 'links'); send(res, l.uid, l.name);
+    if (!l.folder) { countDownload(req, res, l, 'links'); return send(res, l.uid, l.name); }
+    const inside = await folderFiles(l);
+    if (req.query.name) {
+      const name = safeName(req.query.name);
+      if (!inside.some(f => f.name === name)) fail(404, 'File not found');
+      countDownload(req, res, l, 'links'); return send(res, l.uid, name);
+    }
+    if (!inside.length) fail(404, 'This folder is empty');
+    countDownload(req, res, l, 'links');
+    const zip = require('archiver')('zip', { store: true });
+    res.attachment((l.folder.replace(/[^\w -]/g, '_') || 'folder') + '.zip');
+    zip.on('error', () => res.destroy()); res.on('close', () => { if (!res.writableFinished) zip.abort(); });
+    zip.pipe(res);
+    for (const f of inside) zip.file(path.join(folder(l.uid), f.name), { name: f.name });
+    zip.finalize();
   });
 
   async function wipe(uid) {
@@ -303,6 +372,7 @@ module.exports = (app, c) => {
     for (const b of all('SELECT * FROM bin WHERE uid=?', uid)) await binAction(b, 'purge'); run('DELETE FROM links WHERE uid=?', uid); run('DELETE FROM tokens WHERE uid=?', uid);
     run("UPDATE audit SET who='deleted user', name='(removed)' WHERE uid=?", uid);
     run('UPDATE users SET email=NULL, verified=1, prefs=NULL WHERE id=?', uid);
+    social.forgetShares(uid); run('DELETE FROM origin WHERE box=?', String(uid));
   }
   app.post('/api/note', (req, res) => {
     const u = me(req), name = safeName(req.body.name), shared = req.body.box === 'shared', box = shared ? 'shared' : String(u.id);
@@ -336,6 +406,8 @@ module.exports = (app, c) => {
     const picked = (shared ? (await sharedList()).filter(f => f.uid === u.id) : all_).filter(f => wanted && f.folder === wanted);
     if (!picked.length) fail(404, 'You have no files of your own in that folder');
     if (!u.exe && picked.some(f => PROGRAM.test(f.name))) fail(403, 'This folder holds programs. Ask the admin to allow public program links.');
+    if (picked.some(f => one("SELECT 1 AS x FROM origin WHERE box=? AND name=? AND approver IS NOT NULL AND IFNULL(status,'')<>'approved'", String(u.id), f.name)))
+      fail(403, 'This folder has a saved group file that its uploader has not approved for public links');
     const bytes = list_ => list_.reduce((n, f) => n + f.size, 0), disk = await fsp.statfs(SHARES);
     if (bytes(all_) + bytes(picked) > u.quota * GB || disk.bavail * disk.bsize - bytes(picked) < Number(process.env.MIN_FREE_GB || 20) * GB)
       fail(413, 'Not enough space to zip this folder');
@@ -357,7 +429,7 @@ module.exports = (app, c) => {
     });
   app.post('/api/delete/:token', async (req, res) => {
     const t = take(req.params.token, 'delete');
-    await wipe(t.uid); run('DELETE FROM users WHERE id=?', t.uid); res.json({ ok: true });
+    await social.hold(t.uid); await wipe(t.uid); social.forgetUser(t.uid); run('DELETE FROM ids WHERE uid=?', t.uid); run('DELETE FROM users WHERE id=?', t.uid); res.json({ ok: true });
   });
   app.post('/api/wipe', async (req, res) => { await wipe(me(req).id); res.json({ ok: true }); });
   app.get('/api/export', async (req, res) => {
@@ -380,10 +452,10 @@ module.exports = (app, c) => {
     await binAction(one('SELECT * FROM bin WHERE id=?', Number(req.params.id)), req.body.action); res.json({ ok: true });
   });
   app.get('/api/admin', admin, async (req, res) => {
-    const users = all('SELECT id,name,status,quota,exe,email,verified FROM users ORDER BY status DESC, name');
+    const users = all('SELECT id,name,status,quota,exe,email,verified,dummy FROM users ORDER BY status DESC, name');
     for (const u of users) u.files = await list(u.id);
     const st = await fsp.statfs(SHARES);
-    res.json({ disk: { free: st.bavail * st.bsize, total: st.blocks * st.bsize }, bin: all('SELECT id,box,name,at,size FROM bin ORDER BY at DESC'), base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
+    res.json({ hold: social.held(), holdWarnGB: Number(process.env.HOLD_WARN_GB || 20), disk: { free: st.bavail * st.bsize, total: st.blocks * st.bsize }, bin: all('SELECT id,box,name,at,size FROM bin ORDER BY at DESC'), base: (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), users, shared: await sharedList(),
       links: all('SELECT l.id,l.name,l.downloads,u.name AS owner FROM links l JOIN users u ON u.id=l.uid'),
       audit: all('SELECT at,who,name,box,size FROM audit ORDER BY at DESC LIMIT 500'),
       old: all('SELECT id,title FROM shares ORDER BY created DESC') });
@@ -396,10 +468,29 @@ module.exports = (app, c) => {
     if (b.status === 'disabled') run('DELETE FROM links WHERE uid=?', id);
     if (b.quota > 0) run('UPDATE users SET quota=? WHERE id=?', Number(b.quota), id);
     if (b.exe !== undefined) run('UPDATE users SET exe=? WHERE id=?', b.exe ? 1 : 0, id);
-    if (b.password) run('UPDATE users SET pw=? WHERE id=?', await hashPw(b.password), id);
+    if (b.password) run('UPDATE users SET pw=? WHERE id=?', one('SELECT dummy FROM users WHERE id=?', id)?.dummy ? await shortPw(b.password) : await hashPw(b.password), id);
     res.json({ ok: true });
   });
-  app.delete('/api/users/:id', admin, (req, res) => { run("DELETE FROM users WHERE id=? AND status='pending'", Number(req.params.id)); res.json({ ok: true }); });
+  app.delete('/api/users/:id', admin, async (req, res) => {
+    const id = Number(req.params.id), t = one('SELECT status FROM users WHERE id=?', id) || fail(404, 'Not found');
+    if (t.status !== 'pending') { await social.hold(id, req.query.files === 'hold'); await wipe(id); social.forgetUser(id); run('DELETE FROM ids WHERE uid=?', id); }
+    run('DELETE FROM users WHERE id=?', id); // sessions stop working at once: the account no longer exists
+    res.json({ ok: true });
+  });
+  // Dummy accounts: made only from the admin port, active at once, no email, short password allowed.
+  const shortPw = p => {
+    p = String(p || '');
+    if (p.length < 4 || Buffer.byteLength(p) > 72) fail(400, 'Password must be 4 to 72 characters');
+    return bcrypt.hash(p, 12);
+  };
+  app.post('/api/users', admin, async (req, res) => {
+    const name = String(req.body.name || '').trim();
+    if (!/^[\w.-]{2,24}$/.test(name)) fail(400, 'Username: 2 to 24 letters, numbers, dots or dashes');
+    const pw = await shortPw(req.body.password);
+    if (one('SELECT 1 AS x FROM users WHERE name=?', name)) fail(409, 'That username is taken');
+    run("INSERT INTO users(name,pw,status,quota,verified,dummy) VALUES(?,?,'active',5,1,1)", name, pw);
+    res.json({ ok: true });
+  });
   const adminBox = v => v === 'shared' ? 'shared' : String(Number(v));
   app.get('/api/admin/file', admin, (req, res) => send(res, adminBox(req.query.box), safeName(req.query.name)));
   app.post('/api/admin/note', admin, (req, res) => {
@@ -412,5 +503,7 @@ module.exports = (app, c) => {
   app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
   app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });
 
+  social = require('./social')(app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES });
+  auth = require('./auth')(app, { db, fail, me, run, one, admin, limit, sha, random, hashPw, bcrypt, mailer, session });
   app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id', '/delete/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 };

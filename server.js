@@ -23,14 +23,18 @@ app.use((req, res, next) => {
   delete req.headers['x-forwarded-for']; delete req.headers['x-forwarded-proto']; delete req.headers['x-forwarded-host'];
   next();
 });
+let giphyOn = () => false;
+try { const q = db.prepare("SELECT val FROM settings WHERE key='giphy'"); giphyOn = () => !!q.get()?.val; }
+catch { giphyOn = () => { try { return !!db.prepare("SELECT val FROM settings WHERE key='giphy'").get()?.val; } catch { return false; } }; }
 app.use((req, res, next) => {
   res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'" });
+    'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'"
+      + (giphyOn() ? "; img-src 'self' https://*.giphy.com; connect-src 'self' https://api.giphy.com" : '') });
   if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
   if (!['GET', 'HEAD'].includes(req.method) && !req.get('x-cratedrop')) return res.sendStatus(403);
   next();
 });
-app.use(express.json({ limit: '20kb' }));
+app.use(express.json({ limit: '20kb', type: req => req.method !== 'PUT' && !!req.is('application/json') }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };

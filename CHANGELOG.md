@@ -1,5 +1,54 @@
 # Changelog
 
+## v1.3.0
+- Folder links open a folder view with single downloads and Download all as ZIP.
+- Notification bell for chats, shared files, group files and link requests.
+
+## v1.3.0-beta.2
+- The shared bucket is gone. Its files moved to their owners and stay shared with everyone.
+
+## v1.3.0-beta.1
+- Tabs for My files, Shared with me, Groups and Recycle bin.
+- Select all, delete selected and sorting.
+- Previews close with X, backdrop or Escape.
+- Public links on copies saved from a group need the uploader\'s approval.
+- Admin can delete any account.
+- Fixed the empty Sign-in and app box.
+
+## v1.2.9
+- Optional GIPHY search in chat, off until the admin adds an API key.
+
+## v1.2.8
+- The admin chooses how long chat messages are kept, including forever.
+
+## v1.2.7
+- The admin can create dummy accounts with no email and a short password.
+
+## v1.2.6
+- Shared with me is organised by group, each with scrolling Members and Files lists.
+- Chat updates in real time, with a new message layout and relative times.
+
+## v1.2.5
+Stage 1:
+- Save shared files to your own storage, labelled "uploaded by". Saved copies survive the original being deleted.
+- Deleted accounts: files shared with a group or everyone wait in an admin holding area with no time limit.
+- Audit log records shares and saves.
+Stage 2:
+- Chat for everyone, groups, direct messages and IT, with GIFs and unread counts.
+- Profile pictures, initials and online status.
+Sign-in and app:
+- Optional two-factor (authenticator or email code) with recovery codes and admin reset.
+- Optional Google, Microsoft and business or school sign-in.
+- Windows app download pointed at your server.
+
+## v1.2.0
+- Share your own files with people, groups or everyone without re-uploading.
+- Groups anyone can create, with invites, permissions and admin handover.
+- Folder picker, quick guide, scroll boxes and share warnings on delete.
+
+## v1.1.0
+- Install as an app on phones and computers, with its own icon and full-screen window.
+
 ## v1.0.0
 First release.
 - Invite-only accounts with admin approval, optional email confirmation and password reset.

@@ -19,9 +19,17 @@ function hover(el, fill) {
   el.onpointerleave = el.onpointerdown = () => { clearTimeout(timer); hidePop(); };
   return el;
 }
+function modal(title, content, onClose) {
+  hidePop();
+  const d = h('dialog', { className: 'lightbox' }, h('div', { className: 'bar' }, h('b', { textContent: title }),
+    h('button', { className: 'quiet close', textContent: '✕', ariaLabel: 'Close preview', onclick: () => d.close() })), content);
+  d.onclick = e => { if (e.target === d) d.close(); };
+  d.onclose = () => { d.remove(); onClose?.(); };
+  document.body.append(d); d.showModal();
+}
 function preview(url, f) {
   if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name) && f.size < 15e6)
-    return hover(h('a', { href: url }, h('img', { src: url, className: 'thumb', loading: 'lazy', alt: f.name })),
+    return hover(h('a', { href: url, onclick: e => { e.preventDefault(); modal(f.name, h('img', { src: url, alt: f.name })); } }, h('img', { src: url, className: 'thumb', loading: 'lazy', alt: f.name })),
       box => box.append(h('img', { src: url, alt: f.name })));
   if (!/\.(obj|glb)$/i.test(f.name) || f.size >= 6e7) return false;
   return hover(h('button', { className: 'thumb quiet', textContent: '3D', ariaLabel: 'Preview ' + f.name, onclick: () => view3d(url, f.name).catch(e => alert(e.message)) }),
@@ -150,9 +158,8 @@ async function view3d(url, name) {
   c.onpointerup = c.onpointercancel = () => { last = null; };
   c.onpointermove = e => { if (!last) return; yaw += (e.clientX - last.clientX) / 120; pitch += (e.clientY - last.clientY) / 120; last = e; redraw(); };
   c.onwheel = e => { e.preventDefault(); zoom *= e.deltaY < 0 ? 1.1 : .9; redraw(); };
-  const box = h('div', { className: 'viewer' }, h('b', { textContent: name + ' (drag to turn, scroll to zoom)' }), c);
-  box.append(h('button', { textContent: 'Close', onclick: () => { draw.free(); box.remove(); } }));
-  document.body.append(box); redraw();
+  modal(name + ' (drag to turn, scroll to zoom)', c, () => draw.free());
+  redraw();
 }
 function binSection(items, base, done) {
   const act = async (id, action) => { await post(base + id, { action }); done(); };
