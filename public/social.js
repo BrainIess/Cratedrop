@@ -36,7 +36,7 @@ function drop(key, title, ...kids) {
 function sharedRow(f) {
   const url = `/d/s?owner=${f.owner}&name=${encodeURIComponent(f.name)}`;
   return h('div', { className: 'row' }, preview(url, f), h('span', { textContent: f.name }),
-    h('small', { textContent: `${size(f.size)} from ${f.who}` }), f.note && h('small', { textContent: f.note }), f.from && h('small', { textContent: 'uploaded by ' + f.from }),
+    h('small', { textContent: `${size(f.size)} from ${f.who}` }), scanBadge(f), btn('Comments', () => commentsFor(f.owner, f.name)), f.note && h('small', { textContent: f.note }), f.from && h('small', { textContent: 'uploaded by ' + f.from }),
     btn('Save to my files', async () => { await post('/api/save', { owner: f.owner, name: f.name }); home(); }),
     h('a', { className: 'btn', href: url + '&dl=1', textContent: 'Download' }));
 }
@@ -107,7 +107,7 @@ function guide() {
     'The bell shows new chats and files shared with you. Folder links let people download one file or everything as a ZIP.',
     'Create a group under the Groups tab, where each group has its own members and files. Invited people choose to accept. Deleting a group unshares its files. Members keep them.',
     'Save to my files keeps your own copy of something shared with you, even if the uploader later deletes theirs.', 'Hover over a picture or 3D tile to preview it.',
-    'Chat talks to everyone, a group, one person or IT. The admin chooses how long messages are kept. Set your picture under the cog.',
+    'Open Chat and press Add to send someone a request. You can also chat with everyone, a group or IT, and attach files with the plus button. The admin chooses how long messages are kept. Set your picture under the cog.',
     'Under the cog you can also turn on two-factor, link a Google, Microsoft or work account, and download the Windows app.'];
   const el = section('Quick guide', h('ul', {}, ...tips.map(t => h('li', { textContent: t }))),
     btn('Got it', async () => { try { localStorage.setItem('cd_guide', '1'); } catch {} el.remove(); }, ''));
@@ -140,7 +140,7 @@ function avatar(id, name, version) {
   el.style.background = `hsl(${id * 67 % 360} 45% 38%)`;
   return el;
 }
-let chatButton, chatOpen = 'all', chatUnread = 0, chatMuted = localStorage.getItem('cd_chatmute') === '1';
+let chatButton, chatOpen = null, chatUnread = 0, chatMuted = localStorage.getItem('cd_chatmute') === '1';
 let chatRefresh = () => {}, refreshBell = () => {};
 async function inbox() {
   const [items, chat] = await Promise.all([api('/api/notifications'), api('/api/chat')]);
@@ -148,6 +148,7 @@ async function inbox() {
   const item = (text, go) => h('button', { className: 'quiet', textContent: text, onclick: async () => { d.close(); try { await go(); refreshBell(); } catch (e) { alert(e.message); } } });
   const open = n => async () => {
     await post('/api/notifications', { id: n.id });
+    if (n.kind === 'friend') { chatOpen = null; return chatView(); }
     if (n.kind === 'request') homeTab = 'files';
     else if (n.target.startsWith('g:')) { homeTab = 'groups'; groupTab = Number(n.target.slice(2)); opened.add('f' + groupTab); }
     else { homeTab = 'shared'; opened.add(n.target === 'all' ? 'all' : 'direct'); }
@@ -170,7 +171,7 @@ function ago(at) {
 }
 function startChat() {
   if (chatButton) return;
-  chatButton = h('button', { className: 'quiet', textContent: 'Chat', onclick: () => chatView().catch(e => alert(e.message)) });
+  chatButton = h('button', { className: 'quiet', textContent: 'Chat', onclick: () => { chatOpen = null; chatView().catch(e => alert(e.message)); } });
   const bell = h('button', { className: 'quiet', textContent: '🔔', ariaLabel: 'Notifications', onclick: () => inbox().catch(e => alert(e.message)) });
   cog.before(chatButton, bell);
   const tick = async () => {
@@ -186,67 +187,121 @@ function startChat() {
   tick(); setInterval(() => { tick(); chatRefresh(); }, 30000);
   new EventSource('/api/chat/stream').onmessage = () => { tick(); chatRefresh(); };
 }
+const EMOJI = '😀 😂 🤣 😊 😍 😘 😎 🤔 😅 😭 😡 😴 🤯 🥳 👍 👎 👏 🙏 💪 👀 🔥 ✨ 🎉 ❤️ 💀 💯 ✅ ❌ 🚀 🎮'.split(' ');
+const isImage = n => /\.(png|jpe?g|gif|webp|bmp)$/i.test(n);
 async function chatView() {
   view = 'chat';
-  const list = h('div', { className: 'channels' }), log = h('div', { className: 'messages' }), title = h('h2');
-  const text = h('input', { placeholder: 'Message', maxLength: 1000 }), files = h('select', { ariaLabel: 'Link a shared file' });
-  const gif = h('input', { type: 'file', accept: 'image/gif', hidden: true });
-  let data, last = '', limit = 200;
-  const kept = h('small'), older = h('button', { className: 'quiet', textContent: 'Show older messages', hidden: true, onclick: () => { limit += 200; load(); } });
+  const root = h('div', { className: 'dc' });
+  app.replaceChildren(root);
+  let data, last = '', limit = 200, parts;
+  const face = (id, name, version, online) => h('span', { className: 'face' }, avatar(id, name, version), online ? h('span', { className: 'dot', title: 'Online' }) : '');
+  const friend = (uid, action) => async () => { await post('/api/friends', { uid, action }); last = ''; await load(); };
+  function showList() {
+    const seen = [...data.channels].sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0));
+    const preview_ = m => !m ? 'No messages yet' : `${m.who}: ${m.text || (m.gif || m.url ? 'GIF' : '📎 ' + m.ref)}`;
+    root.replaceChildren(h('h2', { textContent: 'Messages' }),
+      ...seen.map(x => h('button', { className: 'line', onclick: () => open(x.id) },
+        x.person ? face(x.person, x.title, x.avatar, x.online) : h('span', { className: 'avatar hash', textContent: x.id.startsWith('it:') ? '?' : '#' }),
+        h('span', { className: 'who' }, h('b', { textContent: x.title }), h('small', { textContent: preview_(x.last) })),
+        h('small', { textContent: x.last ? ago(x.last.at) : '' }), x.unread ? h('span', { className: 'badge', textContent: x.unread }) : '')),
+      h('h3', { textContent: 'Add people' }),
+      ...data.add.map(p => h('div', { className: 'line' }, face(p.id, p.name, p.avatar), h('span', { className: 'who' }, h('b', { textContent: p.name })),
+        p.state === 'none' ? btn('Add', friend(p.id, 'add'), '') : p.state === 'sent' ? btn('Requested ✕', friend(p.id, 'remove')) : h('span', { className: 'bar' }, btn('Accept', friend(p.id, 'add'), ''), btn('Decline', friend(p.id, 'remove'))))),
+      !data.add.length ? h('small', { textContent: 'You have added everyone.' }) : '');
+  }
   async function load() {
     const channel = chatOpen;
-    const got = await api('/api/chat/messages?limit=' + limit + '&channel=' + encodeURIComponent(channel));
-    kept.textContent = got.days ? `Messages are deleted after ${got.days} day${got.days === 1 ? '' : 's'}.` : 'Messages are kept until someone deletes them.';
-    older.hidden = got.messages.length < limit;
     data = await api('/api/chat');
-    if (channel !== chatOpen) return;
-    title.textContent = data.channels.find(c => c.id === channel)?.title || 'Chat';
-    list.replaceChildren(...data.channels.map(c => h('button', { className: 'folder' + (c.id === channel ? ' on' : ''), onclick: () => open(c.id) },
-      c.person ? avatar(c.person, c.title, c.avatar) : '', ` ${c.title}${c.unread && c.id !== channel ? ` (${c.unread})` : ''}`, c.online ? h('span', { className: 'dot', title: 'Online' }) : '')));
+    if (!channel) return chatOpen ? undefined : showList();
+    const got = await api('/api/chat/messages?limit=' + limit + '&channel=' + encodeURIComponent(channel));
+    if (channel !== chatOpen || !parts) return;
+    const here = data.channels.find(x => x.id === channel);
+    parts.title.replaceChildren(here?.person ? face(here.person, here.title, here.avatar, here.online) : '', h('b', { textContent: here?.title || 'Chat' }),
+      here?.person ? btn('Remove', async () => { if (confirm(`Remove ${here.title}? You will need to add them again to chat.`)) { await friend(here.person, 'remove')(); open(null); } }) : '');
+    parts.kept.textContent = got.days ? `Messages are deleted after ${got.days} days.` : '';
     const key = JSON.stringify(got);
     if (key === last) return;
+    const log = parts.log, near = !last || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     last = key;
-    const near = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || log.dataset.channel !== channel;
-    log.dataset.channel = channel;
-    const face = m => avatar(m.uid, m.who, m.uid === data.me.id ? data.me.avatar : data.channels.find(c => c.person === m.uid)?.avatar);
-    log.replaceChildren(...got.messages.map(m => h('div', { className: 'msg' },
-      h('div', { className: 'from' }, face(m), h('div', {}, h('b', { textContent: m.who }),
-        h('time', { textContent: ago(m.at), title: new Date(m.at).toLocaleString(), dateTime: new Date(m.at).toISOString() }))),
-      h('div', { className: 'body' }, m.text && h('span', { textContent: m.text }), m.gif ? h('img', { className: 'gif', src: '/api/chat/gif/' + m.id, alt: 'GIF' }) : '',
-        m.url ? h('img', { className: 'gif', src: m.url, alt: 'GIF from GIPHY' }) : '', m.url && h('small', { textContent: 'via GIPHY' }),
-        m.ref && h('a', { href: `/d/s?owner=${m.owner}&name=${encodeURIComponent(m.ref)}`, textContent: '📎 ' + m.ref }),
-        (m.uid === data.me.id || got.moderate) && btn('Delete', async () => { await del('/api/chat/messages/' + m.id); load(); })))));
+    const attachment = m => {
+      if (!m.ref) return '';
+      const url = m.owner === data.me.id ? `/d/box/me?name=${encodeURIComponent(m.ref)}` : `/d/s?owner=${m.owner}&name=${encodeURIComponent(m.ref)}`;
+      return h('div', { className: 'attach' }, isImage(m.ref) ? h('img', { className: 'gif', src: url, alt: m.ref }) : '',
+        h('a', { href: url + (m.owner === data.me.id ? '' : '&dl=1'), textContent: '📎 ' + m.ref }));
+    };
+    log.replaceChildren(got.messages.length >= limit ? btn('Show older messages', async () => { limit += 200; last = ''; await load(); }) : '',
+      ...got.messages.map(m => h('div', { className: 'dm' },
+        avatar(m.uid, m.who, m.uid === data.me.id ? data.me.avatar : data.channels.find(x => x.person === m.uid)?.avatar),
+        h('div', {}, h('div', {}, h('b', { textContent: m.who }), h('time', { textContent: ago(m.at), title: new Date(m.at).toLocaleString(), dateTime: new Date(m.at).toISOString() })),
+          m.text && h('div', { className: 'said', textContent: m.text }), m.gif ? h('img', { className: 'gif', src: '/api/chat/gif/' + m.id, alt: 'GIF' }) : '',
+          m.url ? h('img', { className: 'gif', src: m.url, alt: 'GIF from GIPHY' }) : '', attachment(m)),
+        (m.uid === data.me.id || got.moderate) ? h('button', { className: 'quiet x', textContent: '✕', ariaLabel: 'Delete message', onclick: async () => { if (confirm('Delete this message?')) { await del('/api/chat/messages/' + m.id); await load(); } } }) : '')));
     if (near) log.scrollTop = log.scrollHeight;
   }
-  async function open(id) {
-    chatOpen = id; last = ''; limit = 200;
+  const safe = fn => async () => { try { await fn(); } catch (e) { alert(e.message); } };
+  // Gives this chat access to one of your files, then posts it. Existing shares are kept.
+  async function sendFile(name) {
+    const channel = chatOpen, [kind, x, y] = channel.split(':');
+    const target = kind === 'd' ? 'u:' + (Number(x) === data.me.id ? y : x) : channel;
+    const current = ((await api('/api/social')).mine[name] || []).map(t => t.target);
+    if (!current.includes(target)) await post('/api/share', { name, targets: [...current, target] });
+    await post('/api/chat/messages', { channel, file: { owner: data.me.id, name } });
     await load();
-    const s = await api('/api/social'), [kind, x, y] = id.split(':');
-    const other = kind === 'd' ? (Number(x) === data.me.id ? y : x) : null;
-    const usable = [
-      ...s.shared.filter(f => kind === 'g' ? f.via.includes(s.groups.find(g => g.id === Number(x))?.name) : id === 'all' ? f.via.includes('Everyone') : String(f.owner) === other),
-      ...Object.entries(s.mine).filter(([, to]) => to.some(t => t.target === (other ? 'u:' + other : id))).map(([name]) => ({ owner: data.me.id, name }))];
-    files.replaceChildren(h('option', { value: '', textContent: 'No file link' }), ...usable.map(f => h('option', { value: JSON.stringify({ owner: f.owner, name: f.name }), textContent: f.name })));
   }
-  const send = async () => {
-    try { await post('/api/chat/messages', { channel: chatOpen, text: text.value, file: files.value ? JSON.parse(files.value) : null }); text.value = ''; files.value = ''; await load(); }
-    catch (e) { alert(e.message); }
-  };
-  text.onkeydown = e => { if (e.key === 'Enter') send(); };
-  gif.onchange = async () => {
-    const f = gif.files[0]; gif.value = '';
-    if (!f) return;
-    if (f.size > 5 * 1024 * 1024) return alert('GIFs are limited to 5 MB');
-    try { await api('/api/chat/gif?channel=' + encodeURIComponent(chatOpen), { method: 'PUT', body: f }); await load(); } catch (e) { alert(e.message); }
-  };
-  app.replaceChildren(section('Chat', h('div', { className: 'chat' }, list, h('div', {}, title, kept, older, log,
-    h('div', { className: 'bar' }, text, btn('Send', send, ''), btn('GIF', async () => data.giphy ? giphyPicker(data.giphy, gif, async url => { await post('/api/chat/messages', { channel: chatOpen, url }); await load(); }) : gif.click()), files, gif)))));
-  await open(chatOpen);
-  chatRefresh = () => { if (view === 'chat' && log.isConnected) load().catch(() => {}); };
+  async function fromMyFiles() {
+    const { files } = await api('/api/me');
+    const list = h('div', { className: 'dropbody' }, ...files.map(f => h('button', { className: 'quiet', textContent: `${f.name} (${size(f.size)})`,
+      onclick: safe(async () => { list.closest('dialog').close(); await sendFile(f.name); }) })), !files.length ? h('small', { textContent: 'You have no files yet.' }) : '');
+    modal('Share from my files', list);
+  }
+  function uploadAndSend() {
+    const pick = h('input', { type: 'file' });
+    pick.onchange = safe(async () => {
+      const file = pick.files[0];
+      if (!file) return;
+      const names = new Set((await api('/api/me')).files.map(f => f.name)), dot = file.name.lastIndexOf('.');
+      let name = file.name.replace(/[<>:"/\\|?*]/g, '_');
+      const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
+      for (let i = 2; names.has(name); i++) name = `${stem} (${i})${ext}`;
+      uploading++;
+      const ok = await upload('/api/up/me', new File([file], name), parts.progress);
+      uploading--;
+      if (ok) { await sendFile(name); parts.progress.replaceChildren(); }
+    });
+    pick.click();
+  }
+  async function open(id) {
+    chatOpen = id; last = ''; limit = 200; parts = null;
+    if (!id) return load();
+    const it = id.startsWith('it:');
+    const text = h('input', { placeholder: 'Message', maxLength: 1000, ariaLabel: 'Message' }), gif = h('input', { type: 'file', accept: 'image/gif', hidden: true });
+    const tray = h('div', { className: 'tray', hidden: true });
+    const toggle = (kind, items) => () => { const same = tray.dataset.kind === kind && !tray.hidden; tray.dataset.kind = kind; tray.hidden = same; tray.replaceChildren(...items()); };
+    const send = safe(async () => { if (!text.value.trim()) return; await post('/api/chat/messages', { channel: chatOpen, text: text.value }); text.value = ''; tray.hidden = true; await load(); });
+    text.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) send(); };
+    gif.onchange = safe(async () => {
+      const f = gif.files[0]; gif.value = '';
+      if (!f) return;
+      if (f.size > 5 * 1024 * 1024) return alert('GIFs are limited to 5 MB');
+      await api('/api/chat/gif?channel=' + encodeURIComponent(chatOpen), { method: 'PUT', body: f }); await load();
+    });
+    const tool = (label, title, onclick) => h('button', { className: 'quiet tool', textContent: label, title, ariaLabel: title, onclick });
+    parts = { title: h('span', { className: 'title' }), kept: h('small'), log: h('div', { className: 'log' }), progress: h('div') };
+    root.replaceChildren(h('div', { className: 'top' }, tool('←', 'Back to messages', () => open(null)), parts.title), parts.kept, parts.log, parts.progress, tray,
+      h('div', { className: 'composer' },
+        it ? '' : tool('＋', 'Attach a file', toggle('file', () => [btn('Share from my files', safe(fromMyFiles)), btn('Attach file (uploads and shares)', async () => uploadAndSend())])),
+        text, tool('GIF', 'Send a GIF', safe(async () => data.giphy ? giphyPicker(data.giphy, gif, async url => { await post('/api/chat/messages', { channel: chatOpen, url }); await load(); }) : gif.click())),
+        tool('😊', 'Emoji', toggle('emoji', () => EMOJI.map(e => tool(e, e, () => { text.value += e; text.focus(); })))),
+        tool('➤', 'Send', send), gif));
+    await load();
+  }
+  chatRefresh = () => { if (view === 'chat' && root.isConnected) load().catch(() => {}); };
   const timer = setInterval(() => {
-    if (view !== 'chat' || !log.isConnected) return clearInterval(timer);
-    for (const t of log.querySelectorAll('time')) t.textContent = ago(Date.parse(t.dateTime));
+    if (view !== 'chat' || !root.isConnected) return clearInterval(timer);
+    for (const t of root.querySelectorAll('time')) t.textContent = ago(Date.parse(t.dateTime));
   }, 30000);
+  data = await api('/api/chat');
+  await open(chatOpen);
 }
 // Searches run from the browser and GIFs load from GIPHY, as its API terms require.
 function giphyPicker(key, upload, pick) {
@@ -310,7 +365,6 @@ function chatAdmin() {
         if (giphy === null) return;
         try { await post('/api/admin/chat', { giphy }); location.reload(); } catch (e) { alert(e.message); }
       }),
-      btn(d.restrict ? 'People see: shared groups only' : 'People see: everyone', send({ restrict: !d.restrict })),
       h('div', { className: 'bar' }, h('small', { textContent: 'Chat moderators:' }), ...d.users.map(u => btn(`${u.name}: ${u.moderator ? 'yes' : 'no'}`, send({ uid: u.id, moderator: !u.moderator })))),
       ...(threads.length ? threads.map(t => {
         const uid = Number(t.slice(3)), name = d.users.find(u => u.id === uid)?.name || 'Deleted user';
@@ -350,4 +404,52 @@ function backupSection() {
   const fill = async () => { const b = await api('/api/admin/backup'); state.textContent = b.running ? 'Backing up now…' : 'Last backup: ' + b.last; if (b.running) setTimeout(fill, 3000); };
   fill().catch(() => {});
   return section('Backups', state, h('small', { textContent: 'Runs daily. Set BACKUP_DIR to a different drive.' }), btn('Back up now', async () => { await post('/api/admin/backup'); fill(); }));
+}
+const scanBadge = f => f.scan && h('small', { className: f.scan === 'infected' ? 'err' : 'tag', textContent: f.scan === 'clean' ? 'Scanned' : f.scan === 'infected' ? 'Virus: blocked' : 'Not scanned: too large' });
+async function commentsFor(owner, name) {
+  const list = h('div', { className: 'dropbody' }), input = h('input', { placeholder: 'Add a comment', maxLength: 1000 });
+  const fill = async () => list.replaceChildren(...(await api(`/api/comments?owner=${owner}&name=${encodeURIComponent(name)}`)).map(x => row(`${x.who}: ${x.text}`, h('small', { textContent: ago(x.at) }),
+    x.mine && btn('Delete', async () => { await del('/api/comments/' + x.id); fill(); }))));
+  const send = async () => { try { await post('/api/comments', { owner, name, text: input.value }); input.value = ''; await fill(); } catch (e) { alert(e.message); } };
+  input.onkeydown = e => { if (e.key === 'Enter') send(); };
+  await fill();
+  modal('Comments on ' + name, h('div', { className: 'card' }, list, input, btn('Post', send, '')));
+}
+function newVersion(name) {
+  const pick = h('input', { type: 'file' });
+  pick.onchange = async () => {
+    const file = pick.files[0];
+    if (!file) return;
+    const temp = `new-version-${Date.now()}-${name}`.slice(0, 150), box = h('div');
+    modal('New version of ' + name, box);
+    uploading++;
+    const ok = await upload('/api/up/me', new File([file], temp), box);
+    uploading--;
+    if (ok) { try { await post('/api/replace', { name, with: temp }); document.querySelector('dialog')?.close(); home(); } catch (e) { alert(e.message); } }
+  };
+  pick.click();
+}
+async function history_(name) {
+  const list = await api('/api/versions?name=' + encodeURIComponent(name));
+  modal('Older versions of ' + name, h('div', { className: 'dropbody' }, ...(list.length ? list.map(v => row(new Date(v.at).toLocaleString(), h('small', { textContent: size(v.size) }),
+    h('a', { className: 'btn', href: '/d/v/' + v.id, textContent: 'Download' }))) : [h('small', { textContent: 'No older versions.' })])));
+}
+function requestSection() {
+  const box = h('div', { className: 'card' });
+  const fill = async () => box.replaceChildren(...(await api('/api/requests')).map(r => row(r.title, h('small', { textContent: `${size(r.used)} of ${size(r.cap)}, ${r.expires < Date.now() ? 'closed' : 'closes ' + new Date(r.expires).toLocaleDateString()}` }),
+    copy(location.origin + '/r/' + r.id), btn('Close link', async () => { await del('/api/requests/' + r.id); fill(); }))),
+    btn('New request link', async () => {
+      const title = prompt('What should they send you?', 'Send me a file'); if (title === null) return;
+      const days = prompt('Days the link stays open', '7'), gb = prompt('Most it can receive, in GB', '5');
+      await post('/api/requests', { title, days, gb }); fill();
+    }));
+  fill().catch(() => {});
+  return section('File requests', h('small', { textContent: 'Anyone with the link can send you files. They cannot see anything. Files arrive in your Received folder.' }), box);
+}
+async function requestPage(id) {
+  let r;
+  try { r = await api('/api/r/' + id); } catch (e) { return app.replaceChildren(h('p', { textContent: e.message })); }
+  const list = h('div');
+  app.replaceChildren(section(r.title, h('p', { textContent: `Send files to ${r.owner}. Up to ${size(r.left)} left.` }),
+    dropzone(async files => { uploading++; for (const f of files) await upload(`/api/r/${id}/up`, f, list); uploading--; }), list));
 }

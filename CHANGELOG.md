@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.0
+- Redesigned chat with a conversation list, full chat window, emoji, and two ways to attach files.
+- Direct messages now need an accepted friend request. Existing conversations carry over.
+
+## v1.5.1
+- Public and request links show a preview card in Discord, and the download page has a new layout.
+
+## v1.5.0
+- File request links, file versions, comments and optional virus scanning.
+
 ## v1.4.0
 - Daily backups, signed-in devices, download activity and search across everything.
 - The admin panel no longer shows private files.

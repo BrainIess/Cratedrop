@@ -82,6 +82,8 @@ module.exports = (app, c) => {
   try { db.exec('ALTER TABLE links ADD folder TEXT'); } catch {}
   const tell = (uid, text) => db.prepare("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)").run(uid, text, Date.now());
   const blocked = (uid, name) => !!db.prepare("SELECT 1 AS x FROM origin o JOIN users a ON a.id=o.approver WHERE o.box=? AND o.name=? AND IFNULL(o.status,'')<>'approved'").get(String(uid), name);
+  db.exec('CREATE TABLE IF NOT EXISTS scans(box TEXT, name TEXT, size INTEGER, mtime INTEGER, result TEXT, PRIMARY KEY(box,name))');
+  const scanOf = (box, name) => db.prepare('SELECT result FROM scans WHERE box=? AND name=?').get(String(box), name)?.result || '';
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -93,7 +95,7 @@ module.exports = (app, c) => {
     prepare(box);
     const out = [];
     for (const f of await fsp.readdir(folder(box), { withFileTypes: true }))
-      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), from: originOf(box, f.name), ...metaOf(box, f.name), ...await fsp.stat(path.join(folder(box), f.name)).then(s => ({ size: s.size, at: s.mtimeMs })) });
+      if (f.isFile()) out.push({ name: f.name, note: noteOf(box, f.name), from: originOf(box, f.name), scan: scanOf(box, f.name), ...metaOf(box, f.name), ...await fsp.stat(path.join(folder(box), f.name)).then(s => ({ size: s.size, at: s.mtimeMs })) });
     return out;
   }
   const sharedList = async () => (await list('shared')).map(f => ({ ...f,
@@ -266,7 +268,7 @@ module.exports = (app, c) => {
     } finally { busy.delete(t.final); }
   });
 
-  const send = (res, box, name) => res.download(path.join(folder(box), name), name, { dotfiles: 'allow' },
+  const send = (res, box, name) => scanOf(box, name) === 'infected' ? res.status(403).json({ error: 'Blocked: a virus was detected in this file' }) : res.download(path.join(folder(box), name), name, { dotfiles: 'allow' },
     err => { if (err && !res.headersSent) res.sendStatus(err.status || 500); });
   app.get('/d/box/:box', (req, res) => { const u = me(req); send(res, req.params.box === 'shared' ? 'shared' : u.id, safeName(req.query.name)); });
   async function remove(box, name) {
@@ -294,7 +296,7 @@ module.exports = (app, c) => {
     run("UPDATE origin SET status=? WHERE box=? AND name=? AND approver=? AND status='pending'", req.body.ok ? 'approved' : 'denied', String(req.body.box), String(req.body.name), me(req).id);
     res.json({ ok: true });
   });
-  const folderFiles = async l => (await list(l.uid)).filter(f => f.folder === l.folder && (l.exe || !PROGRAM.test(f.name)) && !blocked(l.uid, f.name));
+  const folderFiles = async l => (await list(l.uid)).filter(f => f.folder === l.folder && (l.exe || !PROGRAM.test(f.name)) && !blocked(l.uid, f.name) && f.scan !== 'infected');
   async function folderLink(req, res) {
     const u = me(req), b = req.body, wanted = String(b.folder).slice(0, 60);
     const inside = (await list(u.id)).filter(f => f.folder === wanted);
@@ -355,7 +357,7 @@ module.exports = (app, c) => {
     const l = link(req);
     if (!unlocked(req, l)) return res.status(401).json({ locked: true });
     if (l.folder) return res.json({ name: l.folder, folder: true, owner: l.owner, files: (await folderFiles(l)).map(f => ({ name: f.name, size: f.size, note: f.note })) });
-    res.json({ note: noteOf(l.uid, l.name), name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
+    res.json({ expires: l.expires, note: noteOf(l.uid, l.name), name: l.name, owner: l.owner, sha: l.sha, program: PROGRAM.test(l.name), size: (await stat(path.join(folder(l.uid), l.name)))?.size || 0 });
   });
   app.get('/d/f/:id', async (req, res) => {
     const l = link(req);
@@ -522,7 +524,29 @@ module.exports = (app, c) => {
   app.post('/api/admin/checked', admin, (req, res) => { run('UPDATE shared SET checked=1 WHERE name=?', String(req.body.name)); res.json({ ok: true }); });
   app.delete('/api/admin/link/:id', admin, (req, res) => { run('DELETE FROM links WHERE id=?', req.params.id); res.json({ ok: true }); });
 
-  social = require('./social')(app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES });
+  social = require('./social')(app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES, limit });
   auth = require('./auth')(app, { db, fail, me, run, one, admin, limit, sha, random, hashPw, bcrypt, mailer, session });
-  app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id', '/delete/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+  // Link preview cards for Discord and other chat apps. They are fetched without signing in, so protected links reveal nothing.
+  const esc = s => String(s).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
+  const human = n => { let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]; };
+  app.get(['/f/:id', '/r/:id'], async (req, res) => {
+    let title = 'CrateDrop', text = 'Private file sharing';
+    try {
+      if (req.path.startsWith('/r/')) {
+        const r = one('SELECT r.title, u.name FROM requests r JOIN users u ON u.id=r.uid WHERE r.id=? AND r.expires>?', req.params.id, Date.now());
+        if (r) { title = r.title; text = `Send files to ${r.name}. Open the link to upload.`; }
+      } else {
+        const l = link(req), until = l.expires ? ` · Expires ${new Date(l.expires).toISOString().slice(0, 10)}` : '';
+        if (l.pw) { title = '🔒 Protected download'; text = 'Open the link and enter the password.'; }
+        else if (l.folder) { const f = await folderFiles(l); title = '📁 ' + l.folder; text = `${f.length} files · ${human(f.reduce((n, x) => n + x.size, 0))} · Shared by ${l.owner}${until}\n⬇ Open to download`; }
+        else { title = '📦 ' + l.name; text = `${human((await fsp.stat(path.join(folder(l.uid), l.name))).size)} · Shared by ${l.owner}${until}\n⬇ Open to download`; }
+      }
+    } catch {} // closed or unknown links get the plain card
+    const site = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+    const tags = Object.entries({ 'og:site_name': 'CrateDrop', 'og:title': title, 'og:description': text, 'og:url': site + req.path, 'og:image': site + '/icon-512.png' })
+      .map(([k, v]) => `<meta property="${k}" content="${esc(v)}">`).join('');
+    const html = await fsp.readFile(path.join(__dirname, 'public', 'index.html'), 'utf8');
+    res.set('Cache-Control', 'no-cache').type('html').send(html.replace('<title>CrateDrop</title>', () => `${tags}<title>CrateDrop</title>`).replace('content="#262624"', 'content="#d97757"'));
+  });
+  app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id', '/delete/:id', '/r/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 };

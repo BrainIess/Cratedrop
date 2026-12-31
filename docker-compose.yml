@@ -10,5 +10,9 @@ services:
       - db:/data/db                                # named volume: SQLite is safer off NTFS mounts
       - "${SHARES_DIR:-./data/shares}:/data/shares"
       - "${BACKUP_DIR:-./data/backups}:/data/backups"
+  clamav:                      # optional virus scanner: docker compose --profile scan up -d
+    image: clamav/clamav:stable
+    profiles: [scan]
+    restart: unless-stopped
 volumes:
   db:

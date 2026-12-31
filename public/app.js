@@ -216,7 +216,7 @@ async function home() {
         ondragstart: e => e.dataTransfer.setData('text/cratedrop', JSON.stringify({ box, names: picked.has(f.name) ? [...picked] : [f.name] })) },
         h('div', { className: 'top' }, tick || h('span', { className: 'gap' }), preview(`/d/box/${box}?${q}`, f), h('b', { textContent: f.name }), f.isNew && h('small', { className: 'new', textContent: 'New' }),
           h('small', { textContent: size(f.size) + (box === 'shared' ? ` from ${f.owner || 'unknown'}${f.checked ? '' : ', not scanned'}` : '') }),
-          f.from && h('small', { textContent: 'uploaded by ' + f.from }), f.folder && h('small', { textContent: '📁 ' + f.folder }), ...own.map(t => h('small', { className: 'tag', textContent: t }))),
+          f.from && h('small', { textContent: 'uploaded by ' + f.from }), scanBadge(f), f.folder && h('small', { textContent: '📁 ' + f.folder }), ...own.map(t => h('small', { className: 'tag', textContent: t }))),
         h('div', { className: 'memo', textContent: f.note || '' }),
         h('div', { className: 'acts' },
           h('a', { className: 'btn', href: `/d/box/${box}?${q}`, textContent: 'Download' }),
@@ -225,6 +225,9 @@ async function home() {
           box === 'me' && btn(social.mine[f.name] ? `Shared (${social.mine[f.name].length})` : 'Share', async () => shareWith(f.name, social)),
           box === 'shared' && !mine && btn('Save to my files', async () => { await post('/api/save', { box, name: f.name }); home(); }),
           box === 'me' && me.approvals.mine.find(x => x.name === f.name && x.status) && h('small', { className: 'tag', textContent: 'Link ' + me.approvals.mine.find(x => x.name === f.name).status }),
+          box === 'me' && btn('Comments', () => commentsFor(me.id, f.name)),
+          box === 'me' && btn('New version', async () => newVersion(f.name)),
+          box === 'me' && btn('History', () => history_(f.name)),
           box === 'me' && btn('Public link', async () => share(f.name)),
           mine && btn('Delete', async () => { if (confirm(deleteWarning(box, f.name, social))) { await api(`/api/up/${box}?${q}`, { method: 'DELETE' }); home(); } })));
       rows.push({ el, f, own, text: [f.name, f.note, f.tags, f.folder, f.owner].join(' ').toLowerCase() });
@@ -305,7 +308,7 @@ async function home() {
     files: () => [asks.length && section('Link requests', ...asks.map(r => row(`${r.who} wants a public link for ${r.name}`, btn('Approve', answer(r, true), ''), btn('Deny', answer(r, false))))),
       bucket('me', 'My files', me.files, h('small', { textContent: `${size(used)} of ${me.quota} GB used` })),
       section('My public links', !me.links.length && h('small', { textContent: 'No links yet. Press Public link on one of your files.' }), ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
-        copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); }))))],
+        copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); })))), requestSection()],
     shared: () => [groupSection(social, me, 'shared')],
     mine: () => [sharedByMe(social, me), activitySection()],
     groups: () => [groupSection(social, me, 'groups')],
@@ -400,10 +403,14 @@ async function linkPage(id) {
   if (f.folder) return app.replaceChildren(section('📁 ' + f.name, h('p', { textContent: `Shared by ${f.owner}. Only download programs from people you trust.` }),
     ...f.files.map(x => row(x.name, h('small', { textContent: size(x.size) }), x.note && h('small', { textContent: x.note }), h('a', { className: 'btn', href: `/d/f/${id}?name=${encodeURIComponent(x.name)}`, textContent: 'Download' }))),
     f.files.length ? h('a', { className: 'btn', href: '/d/f/' + id, textContent: 'Download all as ZIP' }) : h('p', { textContent: 'This folder is empty.' })));
-  app.replaceChildren(section(f.name, f.note && h('p', { textContent: f.note }),
-    h('p', { textContent: `${size(f.size)}, shared by ${f.owner}` }),
+  app.replaceChildren(h('section', { className: 'card pill' },
+    h('img', { src: '/logo.svg', alt: '' }),
+    h('h1', { textContent: f.name }),
+    h('p', { textContent: `${size(f.size)} · Shared by ${f.owner}` + (f.expires ? ` · Expires ${new Date(f.expires).toLocaleDateString()}` : '') }),
+    f.note && h('p', { textContent: f.note }),
     f.program && h('p', { className: 'err', textContent: 'This is a program or script. Only run it if you trust the sender.' }),
-    h('a', { className: 'btn', href: '/d/f/' + id, textContent: 'Download' }), h('small', { textContent: 'SHA-256: ' + f.sha })));
+    h('a', { className: 'btn big', href: '/d/f/' + id, textContent: '⬇ Download' }),
+    h('details', {}, h('summary', { textContent: 'Verify this file' }), h('small', { textContent: 'SHA-256: ' + f.sha }))));
 }
 
 const [, kind, id] = location.pathname.split('/');
@@ -454,6 +461,7 @@ else if (kind === 'reset') app.replaceChildren(form('Choose a new password', [['
   async v => { await post('/api/reset/' + id, v); done('Password changed. You can now sign in.'); }));
 else if (kind === 'confirm') app.replaceChildren(form('Confirm your email', [], 'Confirm',
   async () => { await post('/api/confirm/' + id); done('Email confirmed. You can sign in once your account is approved.'); }));
+else if (kind === 'r') requestPage(id);
 else if (kind === 'delete') app.replaceChildren(form(ACCOUNT_DELETE_NOTICE, [], 'Delete permanently',
   async () => { await post('/api/delete/' + id); localStorage.removeItem('cd_prefs'); done('Your account has been deleted.'); }));
 else home();

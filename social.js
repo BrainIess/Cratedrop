@@ -1,7 +1,7 @@
 'use strict';
 // Sharing from a user's own storage to people, groups or everyone. Nothing is copied.
 const fs = require('fs'), path = require('path');
-module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES }) => {
+module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES, limit }) => {
   db.exec('CREATE TABLE IF NOT EXISTS hold(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, name TEXT, size INTEGER, at INTEGER, audience TEXT, kept INTEGER DEFAULT 0)');
   for (const col of ['seen_at INTEGER', 'hide INTEGER DEFAULT 0', 'avatar INTEGER', 'moderator INTEGER DEFAULT 0']) try { db.exec('ALTER TABLE users ADD ' + col); } catch {}
   db.exec(`CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, uid INTEGER, who TEXT, text TEXT, gif INTEGER DEFAULT 0, owner INTEGER, ref TEXT, at INTEGER);
@@ -11,6 +11,10 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
   const giphyKey = () => db.prepare("SELECT val FROM settings WHERE key='giphy'").get()?.val || '';
   db.exec('CREATE TABLE IF NOT EXISTS notifs(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, text TEXT, owner INTEGER, name TEXT, target TEXT, at INTEGER, seen INTEGER DEFAULT 0)');
   db.exec('CREATE TABLE IF NOT EXISTS activity(owner INTEGER, name TEXT, who TEXT, at INTEGER)');
+  if (!one("SELECT 1 AS x FROM sqlite_master WHERE name='friends'")) {
+    db.exec('CREATE TABLE friends(a INTEGER, b INTEGER, ok INTEGER, PRIMARY KEY(a,b))');
+    for (const r of all("SELECT DISTINCT channel FROM msgs WHERE channel LIKE 'd:%'")) { const [, a, b] = r.channel.split(':'); run('INSERT OR IGNORE INTO friends VALUES(?,?,1)', Number(a), Number(b)); }
+  }
   const holdDir = path.join(SHARES, '_hold');
   const describe = t => t === 'all' ? 'Everyone' : t[0] === 'g' ? 'group ' + (one('SELECT name FROM groups_ WHERE id=?', Number(t.slice(2)))?.name || '?')
     : one('SELECT name FROM users WHERE id=?', Number(t.slice(2)))?.name || '?';
@@ -41,7 +45,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
       else if (mayOpen(u.id, s)) {
         const key = s.owner + '/' + s.name, bytes = size(s.owner, s.name);
         if (bytes === null) continue;
-        if (!shared.has(key)) shared.set(key, { owner: s.owner, who: s.who, name: s.name, size: bytes, note: noteOf(s.owner, s.name), from: originOf(s.owner, s.name), via: [], to: [] });
+        if (!shared.has(key)) shared.set(key, { owner: s.owner, who: s.who, name: s.name, size: bytes, note: noteOf(s.owner, s.name), from: originOf(s.owner, s.name), scan: one('SELECT result FROM scans WHERE box=? AND name=?', String(s.owner), s.name)?.result, via: [], to: [] });
         shared.get(key).via.push(label(s.target));
         shared.get(key).to.push(s.target);
       }
@@ -189,6 +193,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
   function visible(a, b) {
     return !restricted() || !!one('SELECT 1 AS x FROM members x JOIN members y ON x.gid=y.gid WHERE x.uid=? AND y.uid=? AND x.joined IS NOT NULL AND y.joined IS NOT NULL', a, b);
   }
+  const bond = (x, y) => one('SELECT * FROM friends WHERE (a=? AND b=?) OR (a=? AND b=?)', x, y, y, x);
   const dm = (a, b) => `d:${Math.min(a, b)}:${Math.max(a, b)}`;
   function may(u, ch, writing) {
     const [kind, x, y] = String(ch).split(':');
@@ -197,7 +202,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     if (kind === 'it') return Number(x) === u.id;
     if (kind !== 'd' || (Number(x) !== u.id && Number(y) !== u.id)) return false;
     const other = Number(x) === u.id ? Number(y) : Number(x);
-    return !writing || (!!one("SELECT 1 AS x FROM users WHERE id=? AND status='active'", other) && visible(u.id, other));
+    return !writing || (!!one("SELECT 1 AS x FROM users WHERE id=? AND status='active'", other) && !!bond(u.id, other)?.ok);
   }
   const moderates = (u, ch) => (ch === 'all' && !!u.moderator) || (ch.startsWith('g:') && !!member(Number(ch.slice(2)), u.id)
     && (!!u.moderator || one('SELECT admin FROM groups_ WHERE id=?', Number(ch.slice(2)))?.admin === u.id));
@@ -229,12 +234,25 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     const u = me(req), now = Date.now();
     run('UPDATE users SET seen_at=? WHERE id=?', now, u.id);
     const unread = ch => one('SELECT COUNT(*) AS n FROM msgs WHERE channel=? AND uid<>? AND id>COALESCE((SELECT last FROM reads WHERE uid=? AND channel=?),0)', ch, u.id, u.id, ch).n;
-    const channel = (id, title, extra) => ({ id, title, unread: unread(id), ...extra });
-    const people = all("SELECT id,name,avatar,hide,seen_at FROM users WHERE status='active' ORDER BY name").filter(p => p.id !== u.id && visible(u.id, p.id));
-    res.json({ giphy: giphyKey(), me: { id: u.id, name: u.name, avatar: u.avatar, hide: !!u.hide }, channels: [
+    const channel = (id, title, extra) => ({ id, title, unread: unread(id), last: one('SELECT who,text,gif,url,ref,at FROM msgs WHERE channel=? ORDER BY id DESC LIMIT 1', id), ...extra });
+    const others = all("SELECT id,name,avatar,hide,seen_at FROM users WHERE status='active' ORDER BY name").filter(p => p.id !== u.id);
+    const people = others.filter(p => bond(u.id, p.id)?.ok);
+    res.json({ add: others.filter(p => !bond(u.id, p.id)?.ok).map(p => { const f = bond(u.id, p.id); return { id: p.id, name: p.name, avatar: p.avatar, state: !f ? 'none' : f.a === u.id ? 'sent' : 'received' }; }), giphy: giphyKey(), me: { id: u.id, name: u.name, avatar: u.avatar, hide: !!u.hide }, channels: [
       channel('all', 'Everyone'), channel('it:' + u.id, 'Send IT a message'),
       ...all('SELECT g.id,g.name FROM groups_ g JOIN members m ON m.gid=g.id WHERE m.uid=? AND m.joined IS NOT NULL', u.id).map(g => channel('g:' + g.id, 'Group: ' + g.name)),
       ...people.map(p => channel(dm(u.id, p.id), p.name, { person: p.id, avatar: p.avatar, online: !p.hide && now - p.seen_at < 60000 }))] });
+  });
+  app.post('/api/friends', (req, res) => {
+    const u = me(req), other = Number(req.body.uid), f = bond(u.id, other);
+    if (req.body.action === 'remove') run('DELETE FROM friends WHERE (a=? AND b=?) OR (a=? AND b=?)', u.id, other, other, u.id);
+    else {
+      if (other === u.id || !one("SELECT 1 AS x FROM users WHERE id=? AND status='active'", other)) fail(404, 'User not found');
+      limit('friend|' + u.id, 100);
+      if (!f) { run('INSERT INTO friends VALUES(?,?,0)', u.id, other); run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'friend',?,?)", other, u.name + ' wants to add you', Date.now()); }
+      else if (!f.ok && f.b === u.id) run('UPDATE friends SET ok=1 WHERE a=? AND b=?', other, u.id);
+    }
+    for (const l of listeners) l.write('data: new\n\n');
+    res.json({ ok: true });
   });
   app.get('/api/chat/messages', (req, res) => {
     const u = me(req), ch = String(req.query.channel);
@@ -386,7 +404,172 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
 
   app.get('/api/activity', (req, res) => res.json(all('SELECT name,who,at FROM activity WHERE owner=? AND at>? ORDER BY at DESC LIMIT 100', me(req).id, Date.now() - 90 * 864e5)));
 
-  return { hold, held, forgetFile: (owner, name) => run('DELETE FROM grants_ WHERE owner=? AND name=?', owner, name),
-    forgetShares: uid => { forgetChat(uid); run('DELETE FROM grants_ WHERE owner=?', uid); },
+  // File request links, versions, comments and virus scanning.
+  const crypto = require('crypto'), net = require('net'), fsp = fs.promises;
+  db.exec(`CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, uid INTEGER, title TEXT, expires INTEGER, cap INTEGER, used INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, name TEXT, size INTEGER, at INTEGER);
+    CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, name TEXT, uid INTEGER, who TEXT, text TEXT, at INTEGER)`);
+  const versionFile = v => path.join(folder(v.uid), '.versions', String(v.id));
+  function forgetExtras(uid, name) {
+    const where = name === undefined ? ['uid=?', [uid]] : ['uid=? AND name=?', [uid, name]];
+    for (const v of all('SELECT * FROM versions WHERE ' + where[0], ...where[1])) fs.rmSync(versionFile(v), { force: true });
+    run('DELETE FROM versions WHERE ' + where[0], ...where[1]);
+    run('DELETE FROM comments WHERE ' + where[0].replace('uid', 'owner'), ...where[1]);
+    if (name === undefined) { run('DELETE FROM requests WHERE uid=?', uid); run('DELETE FROM scans WHERE box=?', String(uid)); }
+    else run('DELETE FROM scans WHERE box=? AND name=?', String(uid), name);
+  }
+  const tell = (uid, text) => run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)", uid, text, Date.now());
+  const freeName = (dir, name) => {
+    const ext = path.extname(name);
+    let as = name;
+    for (let i = 2; fs.existsSync(path.join(dir, as)); i++) as = safeName(`${path.basename(name, ext)} (${i})${ext}`);
+    return as;
+  };
+
+  app.get('/api/requests', (req, res) => res.json(all('SELECT id,title,expires,cap,used FROM requests WHERE uid=?', me(req).id)));
+  app.post('/api/requests', (req, res) => {
+    const u = me(req), days = Math.min(Math.max(parseInt(req.body.days) || 7, 1), 90), gb = Math.min(Math.max(Number(req.body.gb) || 5, 0.1), u.quota);
+    run('INSERT INTO requests(id,uid,title,expires,cap) VALUES(?,?,?,?,?)', crypto.randomBytes(16).toString('base64url'), u.id,
+      String(req.body.title || 'Send me a file').slice(0, 100), Date.now() + days * 864e5, Math.round(gb * 2 ** 30));
+    res.json({ ok: true });
+  });
+  app.delete('/api/requests/:id', (req, res) => { run('DELETE FROM requests WHERE id=? AND uid=?', req.params.id, me(req).id); res.json({ ok: true }); });
+  const openRequest = req => one("SELECT r.*, u.name AS owner, u.quota FROM requests r JOIN users u ON u.id=r.uid WHERE r.id=? AND r.expires>? AND u.status='active'", req.params.id, Date.now())
+    || fail(404, 'This request link does not exist or has closed.');
+  app.get('/api/r/:id', (req, res) => { const r = openRequest(req); res.json({ title: r.title, owner: r.owner, left: Math.max(0, r.cap - r.used) }); });
+  // Upload only: visitors can never list or download anything. Same offset protocol as normal uploads.
+  async function incoming(req) {
+    limit('rq|' + req.ip, 2000);
+    const r = openRequest(req), name = safeName(req.query.name), size = Number(req.query.size);
+    if (!Number.isSafeInteger(size) || size < 0) fail(400, 'Bad size');
+    const dir = folder(r.uid), parts = path.join(dir, '.part'), key = `${r.uid}-${size}-r${r.id.slice(0, 8)}-${name}`.slice(0, 220);
+    fs.mkdirSync(parts, { recursive: true });
+    const others = (await fsp.readdir(parts)).filter(p => p !== key), reserved = list => list.reduce((n, p) => n + Number(p.split('-')[1] || 0), 0);
+    const used = (await Promise.all((await fsp.readdir(dir, { withFileTypes: true })).filter(f => f.isFile()).map(f => fsp.stat(path.join(dir, f.name))))).reduce((n, s) => n + s.size, 0);
+    const disk = await fsp.statfs(SHARES);
+    if (r.used + reserved(others.filter(p => p.includes('-r' + r.id.slice(0, 8)))) + size > r.cap || used + reserved(others.filter(p => p.startsWith(r.uid + '-'))) + size > r.quota * 2 ** 30)
+      fail(413, 'There is not enough room left for that file');
+    if (disk.bavail * disk.bsize - size < Number(process.env.MIN_FREE_GB || 20) * 2 ** 30) fail(507, 'The drive is too full');
+    const part = path.join(parts, key);
+    return { r, dir, name, size, part, offset: (await fsp.stat(part).catch(() => null))?.size || 0 };
+  }
+  const writing = new Set();
+  app.get('/api/r/:id/up', async (req, res) => res.json({ offset: (await incoming(req)).offset }));
+  app.delete('/api/r/:id/up', async (req, res) => { await fsp.rm((await incoming(req)).part, { force: true }); res.json({ ok: true }); });
+  app.put('/api/r/:id/up', async (req, res) => {
+    const t = await incoming(req);
+    if (writing.has(t.part)) fail(423, 'Upload already running');
+    writing.add(t.part);
+    try {
+      let got = (await fsp.stat(t.part).catch(() => null))?.size || 0;
+      if (Number(req.query.offset) !== got) return res.status(409).json({ offset: got });
+      await require('stream/promises').pipeline(req, async function* (src) {
+        for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
+      }, fs.createWriteStream(t.part, { flags: 'a' }));
+      if (got === t.size) {
+        const as = freeName(t.dir, t.name);
+        await fsp.rename(t.part, path.join(t.dir, as));
+        run('UPDATE requests SET used=used+? WHERE id=?', t.size, t.r.id);
+        run('INSERT OR REPLACE INTO meta VALUES(?,?,?,?)', String(t.r.uid), as, 'Received', '');
+        log(t.r.uid, 'Request link', as, 'received', t.size);
+        tell(t.r.uid, `${as} arrived through your request link`);
+      }
+      res.json({ offset: got });
+    } finally { writing.delete(t.part); }
+  });
+  setInterval(() => { // abandoned partial uploads are removed after two days
+    for (const x of all('SELECT id FROM users')) {
+      const parts = path.join(folder(x.id), '.part');
+      for (const p of fs.existsSync(parts) ? fs.readdirSync(parts) : [])
+        if (Date.now() - fs.statSync(path.join(parts, p)).mtimeMs > 2 * 864e5) fs.rmSync(path.join(parts, p), { force: true });
+    }
+  }, 36e5).unref();
+
+  // Versions: the name stays, so shares, folder links and public links keep pointing at the newest file.
+  app.post('/api/replace', async (req, res) => {
+    const u = me(req), name = safeName(req.body.name), incomingName = safeName(req.body.with), dir = folder(u.id);
+    const target = path.join(dir, name), fresh = path.join(dir, incomingName);
+    if (name === incomingName || size(u.id, name) === null || size(u.id, incomingName) === null) fail(404, 'File not found');
+    const id = Number(run('INSERT INTO versions(uid,name,size,at) VALUES(?,?,?,?)', u.id, name, size(u.id, name), Date.now()).lastInsertRowid);
+    await fsp.mkdir(path.join(dir, '.versions'), { recursive: true });
+    await fsp.rename(target, versionFile({ uid: u.id, id }));
+    await fsp.rename(fresh, target);
+    run('DELETE FROM meta WHERE box=? AND name=?', String(u.id), incomingName);
+    run('DELETE FROM scans WHERE box=? AND name=?', String(u.id), name);
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(target)) hash.update(chunk);
+    run('UPDATE links SET sha=? WHERE uid=? AND name=? AND folder IS NULL', hash.digest('hex'), u.id, name);
+    for (const v of all('SELECT * FROM versions WHERE uid=? AND name=? ORDER BY id DESC', u.id, name).slice(5)) {
+      await fsp.rm(versionFile(v), { force: true }); run('DELETE FROM versions WHERE id=?', v.id);
+    }
+    res.json({ ok: true });
+  });
+  app.get('/api/versions', (req, res) => res.json(all('SELECT id,size,at FROM versions WHERE uid=? AND name=? ORDER BY id DESC', me(req).id, String(req.query.name))));
+  app.get('/d/v/:id', (req, res) => {
+    const v = one('SELECT * FROM versions WHERE id=? AND uid=?', Number(req.params.id), me(req).id) || fail(404, 'Not found');
+    res.download(versionFile(v), v.name, { dotfiles: 'allow' });
+  });
+
+  // Comments are visible to the owner and everyone the file is shared with.
+  function onFile(req, src) {
+    const u = me(req), owner = Number(src.owner), name = safeName(src.name);
+    if (owner !== u.id && !all('SELECT * FROM grants_ WHERE owner=? AND name=?', owner, name).some(g => mayOpen(u.id, g))) fail(404, 'Not found');
+    return { u, owner, name };
+  }
+  app.get('/api/comments', (req, res) => {
+    const f = onFile(req, req.query);
+    res.json(all('SELECT id,who,text,at,uid FROM comments WHERE owner=? AND name=? ORDER BY id', f.owner, f.name).map(x => ({ ...x, mine: x.uid === f.u.id || f.owner === f.u.id })));
+  });
+  app.post('/api/comments', (req, res) => {
+    const f = onFile(req, req.body), text = String(req.body.text || '').trim().slice(0, 1000);
+    if (!text) fail(400, 'Write a comment');
+    limit('comment|' + f.u.id, 60);
+    run('INSERT INTO comments(owner,name,uid,who,text,at) VALUES(?,?,?,?,?,?)', f.owner, f.name, f.u.id, f.u.name, text, Date.now());
+    if (f.owner !== f.u.id) tell(f.owner, `${f.u.name} commented on ${f.name}`);
+    res.json({ ok: true });
+  });
+  app.delete('/api/comments/:id', (req, res) => {
+    const u = me(req), x = one('SELECT * FROM comments WHERE id=?', Number(req.params.id));
+    if (!x || (x.uid !== u.id && x.owner !== u.id)) fail(403, 'You cannot delete that');
+    run('DELETE FROM comments WHERE id=?', x.id); res.json({ ok: true });
+  });
+
+  // Virus scanning through an optional ClamAV container (INSTREAM protocol), one file at a time.
+  const clam = process.env.CLAMAV_HOST, clamPort = Number(process.env.CLAMAV_PORT || 3310), maxScan = Number(process.env.SCAN_MAX_MB || 100) * 1048576;
+  const scanFile = file => new Promise((done, broke) => {
+    const s = net.connect(clamPort, clam), input = fs.createReadStream(file, { highWaterMark: 65536 });
+    let reply = '';
+    s.setTimeout(120000, () => s.destroy(new Error('Scanner timed out')));
+    s.on('error', broke); input.on('error', broke);
+    s.on('data', d => { reply += d; });
+    s.on('close', () => /FOUND/.test(reply) ? done('infected') : /OK/.test(reply) ? done('clean') : broke(new Error('Scanner gave no result')));
+    s.on('connect', () => {
+      s.write('zINSTREAM\0');
+      input.on('data', chunk => { const n = Buffer.alloc(4); n.writeUInt32BE(chunk.length); if (!s.write(Buffer.concat([n, chunk]))) { input.pause(); s.once('drain', () => input.resume()); } });
+      input.on('end', () => s.write(Buffer.alloc(4)));
+    });
+  });
+  let scanning = false;
+  async function sweep() {
+    if (scanning) return;
+    scanning = true;
+    try {
+      for (const x of all('SELECT id FROM users')) {
+        const dir = folder(x.id);
+        for (const f of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
+          if (!f.isFile()) continue;
+          const st = fs.statSync(path.join(dir, f.name)), old = one('SELECT * FROM scans WHERE box=? AND name=?', String(x.id), f.name);
+          if (old && old.size === st.size && old.mtime === Math.round(st.mtimeMs)) continue;
+          const result = st.size > maxScan ? 'too large to scan' : await scanFile(path.join(dir, f.name));
+          run('INSERT OR REPLACE INTO scans VALUES(?,?,?,?,?)', String(x.id), f.name, st.size, Math.round(st.mtimeMs), result);
+          if (result === 'infected') tell(x.id, `A virus was detected in ${f.name}. It is blocked, so please delete it.`);
+        }
+      }
+    } catch (e) { console.error('Virus scan paused:', e.message); } finally { scanning = false; }
+  }
+  if (clam) setInterval(sweep, Number(process.env.SCAN_EVERY_MS || 30000)).unref();
+
+  return { hold, held, forgetFile: (owner, name) => (forgetExtras(owner, name), run)('DELETE FROM grants_ WHERE owner=? AND name=?', owner, name),
+    forgetShares: uid => { forgetChat(uid); forgetExtras(uid); run('DELETE FROM grants_ WHERE owner=?', uid); },
     forgetUser: uid => { for (const m of all('SELECT gid FROM members WHERE uid=?', uid)) drop(m.gid, uid); run('DELETE FROM grants_ WHERE owner=? OR target=?', uid, 'u:' + uid); } };
 };
