@@ -160,7 +160,13 @@ async function work() {
   }
   working = false; uploading--; refresh();
 }
-function refresh() { if (view === 'home' && !document.activeElement?.matches('input,select')) home(); }
+let shown = '';
+async function refresh() {
+  const busy = () => view !== 'home' || document.activeElement?.matches('input,select,textarea') || document.querySelector('dialog[open], details.more[open], main input[type=checkbox]:checked, main form');
+  if (busy()) return;
+  const key = JSON.stringify([await api('/api/me'), await api('/api/social')]);
+  if (key !== shown && !busy()) home();
+}
 
 let homeTab = 'files', groupTab = 0;
 async function home() {
@@ -185,6 +191,7 @@ async function home() {
   }
   view = 'home'; hidePop();
   const social = await api('/api/social');
+  shown = JSON.stringify([me, social]);
   if (me.prefs) setPrefs(me.prefs);
   cog.hidden = false; cog.onclick = () => settings(me);
   startChat();
@@ -209,9 +216,10 @@ async function home() {
       const value = prompt(label, current);
       if (value !== null) { await post('/api/meta', { box, names: [...picked], [key]: value }); home(); }
     };
+    const bulk = h('span', { className: 'bar', hidden: true });
     const fileRow = f => {
       const mine = box === 'me' || f.uid === me.id, q = 'name=' + encodeURIComponent(f.name), own = f.tags ? f.tags.split(',') : [];
-      const tick = mine && h('input', { type: 'checkbox', ariaLabel: 'Select ' + f.name, onchange: () => tick.checked ? picked.add(f.name) : picked.delete(f.name) });
+      const tick = mine && h('input', { type: 'checkbox', ariaLabel: 'Select ' + f.name, onchange: () => { tick.checked ? picked.add(f.name) : picked.delete(f.name); bulk.hidden = !picked.size; } });
       const el = h('div', { className: 'row file', draggable: mine,
         ondragstart: e => e.dataTransfer.setData('text/cratedrop', JSON.stringify({ box, names: picked.has(f.name) ? [...picked] : [f.name] })) },
         h('div', { className: 'top' }, tick || h('span', { className: 'gap' }), preview(`/d/box/${box}?${q}`, f), h('b', { textContent: f.name }), f.isNew && h('small', { className: 'new', textContent: 'New' }),
@@ -230,6 +238,9 @@ async function home() {
           box === 'me' && btn('History', () => history_(f.name)),
           box === 'me' && btn('Public link', async () => share(f.name)),
           mine && btn('Delete', async () => { if (confirm(deleteWarning(box, f.name, social))) { await api(`/api/up/${box}?${q}`, { method: 'DELETE' }); home(); } })));
+      const acts = el.querySelector('.acts'), rest = [...acts.children].slice(1);
+      if (rest.length) acts.append(h('details', { className: 'more' }, h('summary', { textContent: '⋯ More' }), h('div', { className: 'bar' }, ...rest)));
+      if (box === 'me' && social.mine[f.name]) el.querySelector('.top').append(h('small', { className: 'tag', textContent: 'Shared with ' + social.mine[f.name].map(t => t.label).join(', ') }));
       rows.push({ el, f, own, text: [f.name, f.note, f.tags, f.folder, f.owner].join(' ').toLowerCase() });
       return el;
     };
@@ -296,9 +307,8 @@ async function home() {
       h('div', { className: 'head' }, h('h2', { textContent: title }), extra, search, ...selects),
       h('div', { className: 'bar' },
         btn('New folder', async () => { const name = prompt('Folder name'); if (name) { await post('/api/folder', { box, name }); home(); } }),
-        btn('Move to folder', async () => { if (!picked.size) return alert('Tick some files first'); const to = await pickFolder(folders); if (to !== null) await move([...picked], to); }),
-        btn('Tag selected', () => ask('tags', 'Tags, separated by commas')),
-        btn('Select all', async () => selectAll()), btn('Delete selected', deleteSelected), sorter),
+        btn('Select all', async () => { selectAll(); bulk.hidden = !picked.size; }), sorter, bulk),
+      (bulk.append(btn('Move to folder', async () => { const to = await pickFolder(folders); if (to !== null) await move([...picked], to); }), btn('Tag selected', () => ask('tags', 'Tags, separated by commas')), btn('Delete selected', deleteSelected)), ''),
       ...groups.map(g => g.el), loose, dropzone(chosen => enqueue(box, chosen)));
   };
   const used = me.files.reduce((n, f) => n + f.size, 0);
@@ -306,7 +316,7 @@ async function home() {
   const answer = (r, ok) => async () => { await post('/api/approvals', { box: r.box, name: r.name, ok }); home(); };
   const pages = {
     files: () => [asks.length && section('Link requests', ...asks.map(r => row(`${r.who} wants a public link for ${r.name}`, btn('Approve', answer(r, true), ''), btn('Deny', answer(r, false))))),
-      bucket('me', 'My files', me.files, h('small', { textContent: `${size(used)} of ${me.quota} GB used` })),
+      bucket('me', 'My files', me.files, h('small', { textContent: `${(used / 2 ** 30).toFixed(2)} of ${me.quota} GB used` })),
       section('My public links', !me.links.length && h('small', { textContent: 'No links yet. Press Public link on one of your files.' }), ...me.links.map(l => row(l.name, h('small', { textContent: `${l.downloads}${l.max ? ' of ' + l.max : ''} downloads` }),
         copy(location.origin + '/f/' + l.id), btn('Revoke', async () => { await del('/api/links/' + l.id); home(); })))), requestSection()],
     shared: () => [groupSection(social, me, 'shared')],
@@ -315,7 +325,7 @@ async function home() {
     bin: () => [binSection(me.bin, '/api/bin/', home)]
   };
   const names = { files: 'My files' + (asks.length ? ` (${asks.length})` : ''), shared: 'Shared with me', mine: 'Shared by me', groups: 'Groups' + (social.groups.some(g => !g.joined) ? ' (invite)' : ''), bin: 'Recycle bin' };
-  const tabs = h('nav', { className: 'bar' }, ...Object.entries(names).map(([key, label]) => h('button', { className: 'folder' + (homeTab === key ? ' on' : ''), textContent: label, onclick: () => { homeTab = key; home(); } })));
+  const tabs = h('nav', { className: 'tabs' }, ...Object.entries(names).map(([key, label]) => h('button', { className: 'folder' + (homeTab === key ? ' on' : ''), textContent: label, onclick: () => { homeTab = key; home(); } })));
   app.replaceChildren(...[guide(), searchAll(social, me), tabs, panel, ...pages[homeTab]()].filter(Boolean));
 }
 
@@ -327,7 +337,7 @@ function adminSettings() {
     s.value = key === 'on' ? (prefs.on ? 'On' : 'Off') : prefs[key];
     return h('label', {}, label, s);
   };
-  app.replaceChildren(section('Background (this device)', pick('theme', 'Colour', Object.keys(THEMES)), pick('style', 'Animation style', ['wave', 'pulse', 'drift', 'still']), pick('on', 'Animation', ['On', 'Off'])),
+  app.replaceChildren(section('Background (this device)', pick('theme', 'Colour', Object.keys(THEMES)), pick('on', 'Animation', ['On', 'Off'])),
     section('Admin session', btn('Back to admin', adminPage, ''), btn('Sign out', async () => { await post('/api/logout'); location.reload(); })));
 }
 async function adminPage() {
@@ -367,19 +377,21 @@ async function adminPage() {
         const name = prompt('Username (2 or more characters)'); if (!name) return;
         const password = prompt('Password (4 or more characters)'); if (!password) return;
         await act(post('/api/users', { name, password }));
-      }), invite, h('div', { className: 'bar' }, search)),
+      }), btn('Email an invite', async () => { const email = prompt('Email address to invite'); if (email) { await post('/api/admin/invite-email', { email }); alert('Invite sent'); adminPage(); } }),
+      invite, h('div', { className: 'bar' }, search)),
     ...d.users.map(u => section(`${u.name} (${u.dummy ? 'dummy, ' : ''}${u.status})`,
       u.status !== 'pending' && btn('Delete account', async () => {
         if (!confirm(`Delete ${u.name}? Shared files go to the holding area. Saved copies other people made are kept.`)) return;
         const keep = confirm('Also move their unshared private files to the holding area?\n\nOK moves them there. Cancel deletes them permanently.');
         await act(del(`/api/users/${u.id}?files=${keep ? 'hold' : 'delete'}`));
       }),
-      h('small', { textContent: `${size(u.used)} of ${u.quota} GB used. Private files are hidden.` + (u.email ? `, ${u.email}${u.verified ? '' : ' (not confirmed)'}` : '') }),
+      h('small', { textContent: `${(u.used / 2 ** 30).toFixed(2)} of ${u.quota} GB used. Private files are hidden.` + (u.email ? `, ${u.email}${u.verified ? '' : ' (not confirmed)'}` : '') }),
       h('div', { className: 'bar' },
         btn(u.status === 'active' ? 'Disable' : 'Approve', () => set(u, { status: u.status === 'active' ? 'disabled' : 'active' }), ''),
         u.status === 'pending' && btn('Reject', () => act(del('/api/users/' + u.id))),
         btn(`Limit: ${u.quota} GB`, async () => { const quota = Number(prompt('Storage limit in GB', u.quota)); if (quota > 0) await set(u, { quota }); }),
         btn(u.exe ? 'Program links: allowed' : 'Program links: blocked', () => set(u, { exe: !u.exe })),
+        btn(u.staff ? 'Admin role: yes' : 'Admin role: no', () => set(u, { staff: !u.staff })),
         btn('Reset password', async () => { const password = prompt('New password: 10+ characters with a capital, number and symbol'); if (password) await set(u, { password }); })),
       ...u.files.map(f => fileRow(u.id, f, u.name)))),
     signinAdmin(), chatAdmin(),
@@ -424,7 +436,7 @@ const cog = h('button', { textContent: '⚙', title: 'Account settings', classNa
 const mute = h('button', { className: 'quiet', textContent: muted ? 'Sound off' : 'Sound on', onclick: () => {
   muted = !muted; localStorage.setItem('cd_muted', muted ? '1' : '0'); mute.textContent = muted ? 'Sound off' : 'Sound on'; } });
 document.querySelector('header').append(h('a', { className: 'btn home', textContent: 'Home', href: kind === 'admin' ? '/admin' : '/' }), install, cog,
-  h('a', { className: 'btn', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' }));
+  h('a', { className: 'btn kofi', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' }));
 
 function settings(me) {
   const sent = () => alert('Check your email for the link.');
@@ -437,9 +449,11 @@ function settings(me) {
     return h('label', {}, label, s);
   };
   app.replaceChildren(
-    section('Background', pick('theme', 'Colour', Object.keys(THEMES)), pick('style', 'Animation style', ['wave', 'pulse', 'drift', 'still']), pick('on', 'Animation', ['On', 'Off'])),
+    section('Background', pick('theme', 'Colour', Object.keys(THEMES)), pick('on', 'Animation', ['On', 'Off'])),
     form(me.email ? 'Change email: ' + me.email : 'Add email', [['email', 'New email', 'email'], ['password', 'Current password', 'password']], 'Send confirmation',
       async v => { await post('/api/email', v); sent(); }),
+    me.staff ? section('Admin: invite someone', form('Invite by email', [['email', 'Their email', 'email']], 'Send invite', async v => { await post('/api/invite-email', v); alert('Invite sent. IT still approves the account.'); })) : '',
+    section('Support', h('a', { className: 'btn', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' })),
     section('Sound', mute),
     profileSection(), securitySection(), devicesSection(),
     section('Help', btn('Show quick guide', async () => { localStorage.removeItem('cd_guide'); home(); })),

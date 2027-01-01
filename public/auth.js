@@ -39,19 +39,28 @@ function securitySection() {
 }
 function signinAdmin() {
   const el = section('Sign-in and Windows app');
+  let tab = '';
   const fill = async () => {
-    const d = await api('/api/admin/signin');
-    const provider = (id, title, extra) => {
+    const d = await api('/api/admin/signin'), names = { google: 'Google', microsoft: 'Microsoft', domain: 'Work or school' };
+    const copyBtn = text => btn('Copy', async () => navigator.clipboard ? navigator.clipboard.writeText(text) : prompt('Copy', text));
+    const providerForm = id => {
       const p = d.providers[id] || {};
-      const f = form(title, [['id', 'Client ID'], ['secret', 'Client secret', 'password'], ...extra], 'Save', async v => { await post('/api/admin/signin', { ...v, provider: id }); fill(); });
-      for (const i of f.querySelectorAll('input')) i.value = p[i.name] || '';
+      const f = form(names[id], [['id', 'Client ID'], ['secret', 'Client secret', 'password'], ...(id === 'microsoft' ? [['tenant', 'Tenant ID (optional)']] : id === 'domain' ? [['issuer', 'Issuer (https)'], ['label', 'Button name']] : [])],
+        'Save', async v => { await post('/api/admin/signin', { ...v, provider: id }); fill(); });
+      for (const i of f.querySelectorAll('input')) if (i.name !== 'secret') i.value = p[i.name] || '';
+      if (p.secret) {
+        const label = f.querySelector('input[name=secret]').parentElement;
+        label.hidden = true;
+        label.after(btn('Secret saved ••••  Replace', async () => { label.hidden = false; }));
+      }
       return f;
     };
     el.replaceChildren(h('h2', { textContent: 'Sign-in and Windows app' }),
-      h('small', { textContent: d.redirect ? 'Redirect address to register with each provider: ' + d.redirect : 'Set PUBLIC_URL in .env before turning these on.' }),
-      btn('Windows app server address: ' + (d.appUrl || 'not set'), async () => { const appUrl = prompt('Address the app should open', d.appUrl); if (appUrl !== null) { await post('/api/admin/signin', { appUrl }); fill(); } }),
-      provider('google', 'Google', []), provider('microsoft', 'Microsoft', [['tenant', 'Tenant ID (blank for any account)']]),
-      provider('domain', 'Business or school (OpenID Connect)', [['issuer', 'Issuer address (https)'], ['label', 'Button name']]),
+      h('div', { className: 'grid2' },
+        row('Callback: ' + (d.redirect || 'set PUBLIC_URL in .env'), d.redirect && copyBtn(d.redirect)),
+        row('App address: ' + (d.appUrl || 'not set'), d.appUrl && copyBtn(d.appUrl), btn('Change', async () => { const appUrl = prompt('Address the Windows app opens', d.appUrl); if (appUrl !== null) { await post('/api/admin/signin', { appUrl }); fill(); } }))),
+      h('div', { className: 'bar' }, ...Object.entries(names).map(([id, n]) => h('button', { className: 'folder' + (tab === id ? ' on' : ''), textContent: `${n}: ${d.providers[id]?.secret ? 'on' : 'off'}`, onclick: () => { tab = tab === id ? '' : id; fill(); } }))),
+      tab ? providerForm(tab) : '',
       ...d.users.map(u => btn(`Reset two-factor for ${u.name}`, async () => { if (confirm('Reset two-factor for ' + u.name + '?')) { await post('/api/admin/reset2fa', { uid: u.id }); fill(); } })));
   };
   fill().catch(() => {});

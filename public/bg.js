@@ -1,48 +1,54 @@
 'use strict';
-// Triangle grid that splits apart around the pointer. Preferences are cached here and synced per account.
-const THEMES = { clay: ['#262624', '#30302e', '#d97757'], oled: ['#000000', '#111111', '#d97757'], navy: ['#0f172a', '#1e293b', '#38bdf8'],
+// Spiderweb background: drifting nodes joined by links, pushed away by pointer and touch.
+const THEMES = { clay: ['#191918', '#242422', '#d97757'], oled: ['#000000', '#111111', '#d97757'], navy: ['#0f172a', '#1e293b', '#38bdf8'],
   forest: ['#10201a', '#1a3027', '#6fbf8b'], plum: ['#211829', '#31233d', '#c084fc'], slate: ['#202428', '#2d3339', '#e2b85c'] };
 const getPrefs = () => { try { return JSON.parse(localStorage.getItem('cd_prefs')) || {}; } catch { return {}; } };
 let setPrefs;
 (() => {
-  const c = document.createElement('canvas'); c.id = 'bg'; c.setAttribute('aria-hidden', 'true'); document.body.prepend(c);
-  const x = c.getContext('2d'), S = 64, H = S * .866;
-  let p, w, h, mx = -999, my = -999, tris = [];
+  const c = document.getElementById('webCanvas'), x = c.getContext('2d'), calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const LINK = 130, REACH = 140;
+  let p, w, h, nodes = [], mx = -999, my = -999, frame;
+  const spawn = () => ({ x: Math.random() * w, y: Math.random() * h, vx: (Math.random() - .5) * .35, vy: (Math.random() - .5) * .35 });
   function size() {
-    w = c.width = innerWidth; h = c.height = innerHeight; tris = [];
-    for (let r = 0; r * H < h; r++) for (let i = -1; i * S / 2 < w; i++) {
-      const up = (i + r) & 1, X = i * S / 2, a = r * H + (up ? H : 0), b = r * H + (up ? 0 : H);
-      tris.push({ pts: [[X, a], [X + S, a], [X + S / 2, b]], cx: X + S / 2, cy: r * H + H * (up ? 2 / 3 : 1 / 3), o: 0 });
-    }
+    const r = Math.min(devicePixelRatio || 1, 2);
+    w = innerWidth; h = innerHeight; c.width = w * r; c.height = h * r; x.setTransform(r, 0, 0, r, 0, 0);
+    nodes = Array.from({ length: Math.min(w < 700 ? 40 : 100, Math.round(w * h / 13000)) }, spawn);
+    draw(false);
   }
-  function draw(t) {
-    x.clearRect(0, 0, w, h); x.strokeStyle = x.fillStyle = THEMES[p.theme][2];
-    const lines = new Path2D(), fills = [new Path2D(), new Path2D(), new Path2D()];
-    for (const q of tris) {
-      const dx = q.cx - mx, dy = q.cy - my, d = dx * dx + dy * dy < 28900 ? Math.hypot(dx, dy) || 1 : 170;
-      q.o += ((p.on ? 1 - d / 170 : 0) - q.o) * .18;
-      if (q.o < .002) q.o = 0;
-      const wave = !p.on ? 0 : p.style === 'wave' ? Math.sin((q.cx + q.cy) / 120 - t / 900) : p.style === 'pulse' ? Math.sin(Math.hypot(q.cx - w / 2, q.cy - h / 2) / 70 - t / 600) : 0;
-      const drift = p.on && p.style === 'drift' ? Math.sin(t / 1400 + q.cx * .05 + q.cy * .03) * 5 : 0;
-      const ox = q.cx + (q.o ? dx / d * q.o * 30 : 0) + drift, oy = q.cy + (q.o ? dy / d * q.o * 30 : 0) - drift, k = 1 - q.o * .3;
-      const level = q.o > .2 ? 2 : wave > .75 ? 1 : wave > .35 ? 0 : -1;
-      for (const path of level < 0 ? [lines] : [lines, fills[level]]) {
-        q.pts.forEach(([a, b], i) => path[i ? 'lineTo' : 'moveTo'](ox + (a - q.cx) * k, oy + (b - q.cy) * k)); path.closePath();
-      }
+  function draw(move) {
+    x.clearRect(0, 0, w, h);
+    const accent = THEMES[p.theme][2], warm = accent === '#d97757';
+    if (move) for (const n of nodes) {
+      n.x = (n.x + n.vx + w) % w; n.y = (n.y + n.vy + h) % h;
+      const dx = n.x - mx, dy = n.y - my, d = Math.hypot(dx, dy);
+      if (d && d < REACH) { n.x += dx / d * (1 - d / REACH) * 4; n.y += dy / d * (1 - d / REACH) * 4; }
     }
-    x.globalAlpha = .13; x.stroke(lines);
-    fills.forEach((f, i) => { x.globalAlpha = [.03, .06, .14][i]; x.fill(f); });
+    x.lineWidth = 1;
+    for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i], b = nodes[j], d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d > LINK) continue;
+      if (move && d < 4) { Object.assign(b, spawn()); continue; } // merged vertices respawn
+      x.globalAlpha = (1 - d / LINK) * .45;
+      x.strokeStyle = !warm ? accent : d > LINK / 2 ? '#c9b49a' : accent;
+      x.beginPath(); x.moveTo(a.x, a.y); x.lineTo(b.x, b.y); x.stroke();
+    }
+    x.globalAlpha = .75; x.fillStyle = accent;
+    for (const n of nodes) { x.beginPath(); x.arc(n.x, n.y, 1.8, 0, 7); x.fill(); }
   }
+  const moving = () => p.on && !calm.matches && !document.hidden;
+  function loop() { frame = 0; if (!moving()) return; draw(true); frame = requestAnimationFrame(loop); }
+  const start = () => { if (!frame && moving()) frame = requestAnimationFrame(loop); };
   setPrefs = next => {
-    p = { theme: 'clay', style: 'wave', on: !matchMedia('(prefers-reduced-motion: reduce)').matches, ...next };
+    p = { theme: 'clay', on: true, ...next };
     if (!THEMES[p.theme]) p.theme = 'clay';
     try { localStorage.setItem('cd_prefs', JSON.stringify(p)); } catch {}
     ['--bg', '--panel', '--accent'].forEach((v, i) => document.documentElement.style.setProperty(v, THEMES[p.theme][i]));
+    if (w) { draw(false); start(); }
   };
-  addEventListener('resize', size);
-  addEventListener('pointermove', e => { mx = e.clientX; my = e.clientY; });
-  document.addEventListener('pointerleave', () => { mx = my = -999; });
-  addEventListener('pointerup', e => { if (e.pointerType === 'touch') mx = my = -999; });
-  setPrefs(getPrefs()); size();
-  (function loop(t) { if (p.on || !loop.done) draw(t || 0); loop.done = !p.on; requestAnimationFrame(loop); })();
+  const point = e => { mx = e.clientX; my = e.clientY; }, away = () => { mx = my = -999; };
+  const on = [[window, 'resize', size], [window, 'pointermove', point], [window, 'pointerdown', point], [window, 'pointerup', e => e.pointerType === 'touch' && away()],
+    [document, 'pointerleave', away], [document, 'visibilitychange', start]];
+  for (const [t, n, f] of on) t.addEventListener(n, f, { passive: true });
+  window.destroyWeb = () => { cancelAnimationFrame(frame); frame = 0; for (const [t, n, f] of on) t.removeEventListener(n, f); x.clearRect(0, 0, w, h); };
+  setPrefs(getPrefs()); size(); start();
 })();

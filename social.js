@@ -3,7 +3,7 @@
 const fs = require('fs'), path = require('path');
 module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, noteOf, originOf, log, admin, SHARES, limit }) => {
   db.exec('CREATE TABLE IF NOT EXISTS hold(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, name TEXT, size INTEGER, at INTEGER, audience TEXT, kept INTEGER DEFAULT 0)');
-  for (const col of ['seen_at INTEGER', 'hide INTEGER DEFAULT 0', 'avatar INTEGER', 'moderator INTEGER DEFAULT 0']) try { db.exec('ALTER TABLE users ADD ' + col); } catch {}
+  for (const col of ['seen_at INTEGER', 'hide INTEGER DEFAULT 0', 'avatar INTEGER', 'moderator INTEGER DEFAULT 0', 'bio TEXT']) try { db.exec('ALTER TABLE users ADD ' + col); } catch {}
   db.exec(`CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, uid INTEGER, who TEXT, text TEXT, gif INTEGER DEFAULT 0, owner INTEGER, ref TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS reads(uid INTEGER, channel TEXT, last INTEGER, PRIMARY KEY(uid,channel));
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, val TEXT)`);
@@ -57,7 +57,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     const u = me(req), name = safeName(req.body.name), target = String(req.body.target || '');
     if (target) run('DELETE FROM grants_ WHERE owner=? AND name=? AND target=?', u.id, name, target);
     else run('DELETE FROM grants_ WHERE owner=? AND name=?', u.id, name);
-    for (const l of listeners) l.write('data: new\n\n');
+    app.locals.nudge();
     res.json({ ok: true });
   });
   app.post('/api/share', (req, res) => {
@@ -76,7 +76,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
         run("INSERT INTO notifs(uid,kind,text,owner,name,target,at) VALUES(?,'file',?,?,?,?,?)", uid,
           `${u.name} shared ${name}${t[0] === 'g' ? ' in ' + describe(t) : ''}`, u.id, name, t, Date.now());
     }
-    for (const l of listeners) l.write('data: new\n\n');
+    app.locals.nudge();
     if (added.length) log(u.id, u.name, name, 'shared with ' + added.map(describe).join(', '), size(u.id, name));
     for (const t of targets) run('INSERT OR IGNORE INTO grants_ VALUES(?,?,?)', u.id, name, t);
     res.json({ ok: true });
@@ -217,11 +217,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
   }
   // Real time: a content-free nudge over Server-Sent Events. Browsers then fetch what they are allowed to see.
   // Registered before the chat routes so that it sees every change they make.
-  const listeners = new Set();
-  app.use(['/api/chat', '/api/admin/chat'], (req, res, next) => {
-    if (req.method !== 'GET') res.on('finish', () => { if (res.statusCode < 300) for (const l of listeners) l.write('data: new\n\n'); });
-    next();
-  });
+  const listeners = app.locals.listeners;
   setInterval(() => { for (const l of listeners) l.write(': ping\n\n'); }, 25000).unref();
   app.get('/api/chat/stream', (req, res) => {
     me(req);
@@ -235,13 +231,14 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     run('UPDATE users SET seen_at=? WHERE id=?', now, u.id);
     const unread = ch => one('SELECT COUNT(*) AS n FROM msgs WHERE channel=? AND uid<>? AND id>COALESCE((SELECT last FROM reads WHERE uid=? AND channel=?),0)', ch, u.id, u.id, ch).n;
     const channel = (id, title, extra) => ({ id, title, unread: unread(id), last: one('SELECT who,text,gif,url,ref,at FROM msgs WHERE channel=? ORDER BY id DESC LIMIT 1', id), ...extra });
-    const others = all("SELECT id,name,avatar,hide,seen_at FROM users WHERE status='active' ORDER BY name").filter(p => p.id !== u.id);
+    const others = all("SELECT id,name,avatar,hide,seen_at,bio FROM users WHERE status='active' ORDER BY name").filter(p => p.id !== u.id);
     const people = others.filter(p => bond(u.id, p.id)?.ok);
-    res.json({ add: others.filter(p => !bond(u.id, p.id)?.ok).map(p => { const f = bond(u.id, p.id); return { id: p.id, name: p.name, avatar: p.avatar, state: !f ? 'none' : f.a === u.id ? 'sent' : 'received' }; }), giphy: giphyKey(), me: { id: u.id, name: u.name, avatar: u.avatar, hide: !!u.hide }, channels: [
+    res.json({ add: others.filter(p => !bond(u.id, p.id)?.ok).map(p => { const f = bond(u.id, p.id); return { id: p.id, name: p.name, avatar: p.avatar, state: !f ? 'none' : f.a === u.id ? 'sent' : 'received' }; }), giphy: giphyKey(), me: { bio: u.bio || '', id: u.id, name: u.name, avatar: u.avatar, hide: !!u.hide }, channels: [
       channel('all', 'Everyone'), channel('it:' + u.id, 'Send IT a message'),
       ...all('SELECT g.id,g.name FROM groups_ g JOIN members m ON m.gid=g.id WHERE m.uid=? AND m.joined IS NOT NULL', u.id).map(g => channel('g:' + g.id, 'Group: ' + g.name)),
-      ...people.map(p => channel(dm(u.id, p.id), p.name, { person: p.id, avatar: p.avatar, online: !p.hide && now - p.seen_at < 60000 }))] });
+      ...people.map(p => channel(dm(u.id, p.id), p.name, { bio: p.bio || '', person: p.id, avatar: p.avatar, online: !p.hide && now - p.seen_at < 60000 }))] });
   });
+  app.post('/api/bio', (req, res) => { run('UPDATE users SET bio=? WHERE id=?', String(req.body.bio || '').trim().slice(0, 300), me(req).id); res.json({ ok: true }); });
   app.post('/api/friends', (req, res) => {
     const u = me(req), other = Number(req.body.uid), f = bond(u.id, other);
     if (req.body.action === 'remove') run('DELETE FROM friends WHERE (a=? AND b=?) OR (a=? AND b=?)', u.id, other, other, u.id);
@@ -251,7 +248,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
       if (!f) { run('INSERT INTO friends VALUES(?,?,0)', u.id, other); run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'friend',?,?)", other, u.name + ' wants to add you', Date.now()); }
       else if (!f.ok && f.b === u.id) run('UPDATE friends SET ok=1 WHERE a=? AND b=?', other, u.id);
     }
-    for (const l of listeners) l.write('data: new\n\n');
+    app.locals.nudge();
     res.json({ ok: true });
   });
   app.get('/api/chat/messages', (req, res) => {
@@ -259,7 +256,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     if (!may(u, ch)) fail(404, 'Chat not found');
     const messages = all('SELECT * FROM (SELECT * FROM msgs WHERE channel=? AND at>? ORDER BY id DESC LIMIT ?) ORDER BY id', ch, cutoff(), Math.min(Number(req.query.limit) || 200, 100000));
     if (messages.length) run('INSERT OR REPLACE INTO reads VALUES(?,?,?)', u.id, ch, messages.at(-1).id);
-    res.json({ messages, moderate: moderates(u, ch), days: days() });
+    res.json({ messages: messages.map(m => m.ref ? { ...m, note: noteOf(m.owner, m.ref) } : m), moderate: moderates(u, ch), days: days() });
   });
   app.post('/api/chat/messages', (req, res) => {
     const u = me(req), ch = String(req.body.channel), text = String(req.body.text || '').trim();
@@ -418,7 +415,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     if (name === undefined) { run('DELETE FROM requests WHERE uid=?', uid); run('DELETE FROM scans WHERE box=?', String(uid)); }
     else run('DELETE FROM scans WHERE box=? AND name=?', String(uid), name);
   }
-  const tell = (uid, text) => run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)", uid, text, Date.now());
+  const tell = (uid, text) => app.locals.nudge() ?? run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)", uid, text, Date.now());
   const freeName = (dir, name) => {
     const ext = path.extname(name);
     let as = name;
@@ -571,5 +568,5 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
 
   return { hold, held, forgetFile: (owner, name) => (forgetExtras(owner, name), run)('DELETE FROM grants_ WHERE owner=? AND name=?', owner, name),
     forgetShares: uid => { forgetChat(uid); forgetExtras(uid); run('DELETE FROM grants_ WHERE owner=?', uid); },
-    forgetUser: uid => { for (const m of all('SELECT gid FROM members WHERE uid=?', uid)) drop(m.gid, uid); run('DELETE FROM grants_ WHERE owner=? OR target=?', uid, 'u:' + uid); } };
+    forgetUser: uid => { run('DELETE FROM friends WHERE a=? OR b=?', uid, uid); for (const m of all('SELECT gid FROM members WHERE uid=?', uid)) drop(m.gid, uid); run('DELETE FROM grants_ WHERE owner=? OR target=?', uid, 'u:' + uid); } };
 };

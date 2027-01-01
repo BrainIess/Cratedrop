@@ -84,6 +84,7 @@ module.exports = (app, c) => {
   const blocked = (uid, name) => !!db.prepare("SELECT 1 AS x FROM origin o JOIN users a ON a.id=o.approver WHERE o.box=? AND o.name=? AND IFNULL(o.status,'')<>'approved'").get(String(uid), name);
   db.exec('CREATE TABLE IF NOT EXISTS scans(box TEXT, name TEXT, size INTEGER, mtime INTEGER, result TEXT, PRIMARY KEY(box,name))');
   const scanOf = (box, name) => db.prepare('SELECT result FROM scans WHERE box=? AND name=?').get(String(box), name)?.result || '';
+  try { db.exec('ALTER TABLE users ADD staff INTEGER DEFAULT 0'); } catch {}
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -174,6 +175,22 @@ module.exports = (app, c) => {
     res.json({ ok: true });
   });
 
+  async function emailInvite(raw, uid, who) {
+    const site = (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), email = cleanEmail(raw);
+    if (!mailer || !site) fail(400, 'Email and PUBLIC_URL need to be set up first');
+    const token = random();
+    run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
+    await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: email, subject: `${who} has invited you to join CrateDrop`,
+      text: `${who} has invited you to join CrateDrop.\n\n${site}/join/${token}\n\nThis link works once and expires in 7 days.` });
+    run("INSERT INTO audit VALUES(?,?,?,?,'invite',0)", Date.now(), uid, who, 'Invite sent to ' + email);
+  }
+  app.post('/api/admin/invite-email', admin, async (req, res) => { await emailInvite(req.body.email, 0, 'IT'); res.json({ ok: true }); });
+  app.post('/api/invite-email', async (req, res) => {
+    const u = me(req);
+    if (!u.staff) fail(403, 'Only admins can invite people');
+    limit('invite|' + u.id, 20);
+    await emailInvite(req.body.email, u.id, u.name); res.json({ ok: true });
+  });
   app.post('/api/invites', admin, (req, res) => {
     const token = random();
     run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
@@ -221,7 +238,7 @@ module.exports = (app, c) => {
     const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
     const approvals = { mine: all('SELECT name,status FROM origin WHERE box=? AND approver IS NOT NULL', String(u.id)),
       requests: all("SELECT o.box, o.name, x.name AS who FROM origin o JOIN users x ON x.id=CAST(o.box AS INTEGER) WHERE o.approver=? AND o.status='pending'", u.id) };
-    res.json({ approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
+    res.json({ staff: !!u.staff, approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
       sharedQuota: Number(process.env.SHARED_QUOTA_GB || 100), bin: all("SELECT id,box,name,at,size FROM bin WHERE uid=? ORDER BY at DESC", u.id),
       links: all('SELECT id,name,folder,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
@@ -469,7 +486,7 @@ module.exports = (app, c) => {
     await binAction(one('SELECT * FROM bin WHERE id=?', Number(req.params.id)), req.body.action); res.json({ ok: true });
   });
   app.get('/api/admin', admin, async (req, res) => {
-    const users = all('SELECT id,name,status,quota,exe,email,verified,dummy FROM users ORDER BY status DESC, name');
+    const users = all('SELECT id,name,status,quota,exe,email,verified,dummy,staff FROM users ORDER BY status DESC, name');
     for (const u of users) {
       const mine = await list(u.id);
       u.used = mine.reduce((n, f) => n + f.size, 0); u.files = mine.filter(f => isShared(u.id, f.name));
@@ -483,6 +500,7 @@ module.exports = (app, c) => {
   app.post('/api/users/:id', admin, async (req, res) => {
     const id = Number(req.params.id), b = req.body;
     if (b.status === 'active' && one('SELECT verified FROM users WHERE id=?', id)?.verified === 0) fail(400, 'They have not confirmed their email yet');
+    if (b.staff !== undefined) run('UPDATE users SET staff=? WHERE id=?', b.staff ? 1 : 0, id);
     if (b.password) run('DELETE FROM tokens WHERE uid=?', id);
     if (['active', 'disabled'].includes(b.status)) run('UPDATE users SET status=? WHERE id=?', b.status, id);
     if (b.status === 'disabled') run('DELETE FROM links WHERE uid=?', id);

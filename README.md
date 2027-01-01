@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.svg" alt="CrateDrop" width="720"></p>
 
-# CrateDrop (v1.6.0)
+# CrateDrop (v1.7.0)
 
 Self-hosted file sharing and chat for friends, family and small teams. Beta software: back up your data and test before relying on it.
 
@@ -18,6 +18,8 @@ Self-hosted file sharing and chat for friends, family and small teams. Beta soft
 
 - File request links (upload only), file versions (last 5) and comments.
 - Daily backups to `BACKUP_DIR`.
+
+- IT can give a user the Admin role, which lets them invite people by email. IT still approves accounts.
 
 ## Install
 1. Install Docker (Docker Desktop on Windows).

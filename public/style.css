@@ -68,3 +68,10 @@ dialog{background:var(--bg);color:var(--ink);border:1px solid var(--accent);bord
 .dm{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:.7rem;padding:.35rem .25rem;border-radius:6px}.dm:hover{background:var(--panel)}.dm time{font-size:.75rem;color:var(--dim);margin-left:.5rem}.said{white-space:pre-wrap}.attach img{display:block}
 .composer{display:flex;align-items:center;gap:.25rem;background:var(--panel);border-radius:12px;padding:.25rem}.composer input{flex:1;min-width:0;border:0;background:none}.tool{border:0;padding:0 .6rem}
 .tray{display:flex;flex-wrap:wrap;gap:.3rem}
+.claude-web-bg{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}html{background:var(--bg)}
+.tabs{display:flex;flex-wrap:nowrap;gap:.35rem;overflow-x:auto}.tabs button{flex:1;white-space:nowrap;background:var(--panel);color:var(--ink);border-color:var(--line)}.tabs button.on{border-color:var(--accent)}
+.more summary{min-height:44px;display:flex;align-items:center;list-style:none;color:var(--dim);padding:0 .5rem}.more[open]{flex-basis:100%}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:.5rem}.name{border:0;background:none;font-weight:700}
+@media(max-width:700px){.grid2{grid-template-columns:1fr}}
+@media(max-width:600px){header .kofi{display:none}header{flex-wrap:nowrap;gap:.35rem}header img{width:2.4rem}header b{font-size:1.4rem}header .btn,header button{font-size:.8rem;padding:.4rem .55rem}.tabs button{font-size:.75rem;padding:.4rem .3rem}}
+.note{margin-left:.75rem;font-style:normal;color:var(--accent)}

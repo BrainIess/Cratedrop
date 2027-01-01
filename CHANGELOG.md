@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.7.0
+- Sounds for sending, receiving, errors, files and notifications.
+- Pages, lists and the bell update live.
+
+## v1.6.2
+- Notes sit beside the file name in Groups and Shared with me.
+
+## v1.6.1
+- New spiderweb background.
+- Bios and chat info sheets, notes on chat and own shared files.
+- Admin role that can email invites.
+- Compact file cards, single-row tabs, tidier mobile header and sign-in settings.
+
 ## v1.6.0
 - Redesigned chat with a conversation list, full chat window, emoji, and two ways to attach files.
 - Direct messages now need an accepted friend request. Existing conversations carry over.

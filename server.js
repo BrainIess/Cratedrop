@@ -35,6 +35,13 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '20kb', type: req => req.method !== 'PUT' && !!req.is('application/json') }));
+app.locals.listeners = new Set();
+let pending = null;
+app.locals.nudge = () => { pending ??= setTimeout(() => { pending = null; for (const l of app.locals.listeners) l.write('data: new\n\n'); }, 300); };
+app.use(['/api'], (req, res, next) => {
+  if (!['GET', 'HEAD'].includes(req.method)) res.on('finish', () => { if (res.statusCode < 300) app.locals.nudge(); });
+  next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
