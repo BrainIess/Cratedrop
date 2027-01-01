@@ -1,10 +1,10 @@
 {
- "name": "CrateDrop",
- "short_name": "CrateDrop",
+ "name": "CRATE",
+ "short_name": "CRATE",
  "start_url": "/",
  "display": "standalone",
- "background_color": "#262624",
- "theme_color": "#262624",
+ "background_color": "#1b1a18",
+ "theme_color": "#1b1a18",
  "icons": [
   {
    "src": "/icon.svg",

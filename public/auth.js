@@ -12,8 +12,8 @@ function providerButtons(mode, invite = '') {
   return box;
 }
 function securitySection() {
-  const box = h('div', {}, h('small', { textContent: 'Loading…' }));
-  const ask = () => prompt('Your CrateDrop password');
+  const box = h('div', { className: 'stack' }, h('small', { textContent: 'Loading…' }));
+  const ask = () => prompt('Your CRATE password');
   const run = fn => async () => { await fn(); fill(); };
   const enrol = type => run(async () => {
     const password = ask(); if (!password) return;
@@ -30,12 +30,10 @@ function securitySection() {
         : h('div', { className: 'bar' }, btn('Use an authenticator app', enrol('app')), btn('Use email codes', enrol('email'))),
       ...linked.map(p => btn('Unlink ' + p, run(async () => { const password = ask(); if (password) await post('/api/unlink', { provider: p, password }); }))),
       providerButtons('link'),
-      h('a', { className: 'btn', href: '/app/CrateDrop.exe', textContent: 'Download Windows app' }),
-      h('small', { textContent: 'The Windows app opens CrateDrop in an Edge or Chrome window. Closing it stops uploads; add the same file again to resume. It does not run in the tray.' }));
-    api('/api/app-version').then(v => box.append(h('small', { textContent: 'CrateDrop version ' + v.version })));
+    );
   };
   fill().catch(e => box.replaceChildren(h('p', { className: 'err', textContent: 'Could not load these settings: ' + e.message })));
-  return section('Sign-in and app', box);
+  return section('Sign-in and two-factor', box);
 }
 function signinAdmin() {
   const el = section('Sign-in and Windows app');
@@ -68,3 +66,59 @@ function signinAdmin() {
 }
 const notice = new URLSearchParams(location.search).get('msg');
 if (notice) { history.replaceState(null, '', '/'); setTimeout(() => alert(notice.slice(0, 200)), 100); }
+const releaseList = list => h('div', { className: 'dropbody' }, ...list.flatMap(r => [h('h3', { textContent: 'Version ' + r.version }), h('ul', {}, ...r.notes.map(n => h('li', { textContent: n })))]));
+// Plain DOM here: this file loads before app.js defines its helpers.
+const versionLabel = Object.assign(document.createElement('button'), { className: 'version', disabled: true });
+function allowChangelog(url) {
+  versionLabel.disabled = false;
+  versionLabel.textContent = versionLabel.dataset.v + ' · Change log';
+  versionLabel.onclick = () => api(url).then(list => modal('Change log', releaseList(list))).catch(e => alert(e.message));
+}
+async function versionTag(kind) {
+  document.body.append(versionLabel);
+  const { version } = await api('/api/app-version');
+  versionLabel.dataset.v = versionLabel.textContent = 'v' + version;
+  if (kind === 'admin') allowChangelog('/api/admin/changelog');
+}
+async function whatsNew() {
+  const news = await api('/api/whatsnew');
+  versionLabel.dataset.v = versionLabel.textContent = 'v' + news.version;
+  if (news.announce) document.querySelector('header').after(h('p', { className: 'announce', textContent: news.announce }));
+  if (news.staff) allowChangelog('/api/changelog');
+  if (news.releases.length) modal("What's new", releaseList(news.releases), () => post('/api/whatsnew').catch(() => {}));
+}
+function appSection() {
+  return section('Windows app', h('div', { className: 'stack' }, h('a', { className: 'btn', href: '/app/CRATE.exe', textContent: 'Download Windows app' }),
+    h('small', { textContent: 'Opens CRATE in an Edge or Chrome window. Closing it stops uploads; add the same file again to resume. It does not run in the tray.' })));
+}
+// Groups the sections already on screen into tabs, by heading.
+const tabChoice = {};
+function tabbed(page, rules, other) {
+  const kids = [...app.children], where = el => rules.find(r => r[1].test(el.querySelector('h1,h2')?.textContent || ''))?.[0] || other;
+  const names = [...rules.map(r => r[0]), other].filter(n => kids.some(k => where(k) === n));
+  const bar = h('nav', { className: 'tabs' });
+  const show = name => {
+    tabChoice[page] = name;
+    for (const k of kids) k.hidden = where(k) !== name;
+    bar.replaceChildren(...names.map(n => h('button', { className: n === name ? 'on' : '', textContent: n, onclick: () => show(n) })));
+  };
+  app.prepend(bar);
+  show(names.includes(tabChoice[page]) ? tabChoice[page] : names[0]);
+}
+function toolsSection() {
+  const box = h('div', { className: 'stack' });
+  const send = async body => { try { await post('/api/admin/tools', body); fill(); return true; } catch (e) { alert(e.message); } };
+  const fill = async () => {
+    const d = await api('/api/admin/tools');
+    const who = h('select', { ariaLabel: 'Account to sign out' }, ...d.users.map(u => h('option', { value: u.id, textContent: u.name })));
+    box.replaceChildren(
+      h('small', { textContent: `Up ${d.hours} hours on Node ${d.node}. Email ${d.mail ? 'is' : 'is not'} set up.` }),
+      btn('Announcement: ' + (d.announce || 'none'), async () => { const announce = prompt('Shown to everyone at the top of the page. Leave empty to clear.', d.announce); if (announce !== null) await send({ announce }); }),
+      btn(`Storage limit for new accounts: ${d.quota} GB`, async () => { const quota = Number(prompt('GB', d.quota)); if (quota > 0) await send({ quota }); }),
+      btn('Send a test email', async () => { const testmail = prompt('Send to'); if (testmail && await send({ testmail })) alert('Sent'); }),
+      d.users.length ? h('div', { className: 'bar' }, who, btn('Sign this account out everywhere', async () => { await send({ signout: who.value }); })) : '',
+      h('a', { className: 'btn', href: '/api/admin/audit.csv', textContent: 'Download audit log (CSV)' }));
+  };
+  fill().catch(() => {});
+  return section('Admin tools', box);
+}

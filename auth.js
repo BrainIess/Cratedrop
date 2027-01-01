@@ -23,7 +23,7 @@ module.exports = (app, { db, fail, me, run, one, admin, limit, sha, random, hash
     if (!mailer || !u.email || !u.verified) fail(400, 'Add and confirm an email first');
     const code = String(crypto.randomInt(1e6)).padStart(6, '0');
     codes.set(u.id, { hash: sha(code), until: Date.now() + 6e5 });
-    mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: u.email, subject: 'Your CrateDrop sign-in code', text: `${code}\n\nExpires in 10 minutes.` })
+    mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: u.email, subject: 'Your CRATE sign-in code', text: `${code}\n\nExpires in 10 minutes.` })
       .catch(e => console.error('Email failed:', e.message));
   }
   function verify(u, code) {
@@ -113,6 +113,7 @@ module.exports = (app, { db, fail, me, run, one, admin, limit, sha, random, hash
     }
     if (s.mode === 'join' && !linked) {
       const hash = await hashPw(random().slice(0, 16) + 'Aa1!');
+      const inviter = one('SELECT inviter FROM invites WHERE hash=?', sha(s.invite))?.inviter;
       if (!run('DELETE FROM invites WHERE hash=? AND expires>?', sha(s.invite), Date.now()).changes) return back(res, 'This invite has been used or has expired.');
       const stem = String(c.email || c.preferred_username || 'user').split('@')[0].replace(/[^\w.-]/g, '').slice(0, 20).padEnd(3, '_');
       let name = stem;
@@ -121,10 +122,12 @@ module.exports = (app, { db, fail, me, run, one, admin, limit, sha, random, hash
       const email = c.email_verified === true && !one('SELECT 1 AS x FROM users WHERE email=?', c.email.toLowerCase()) ? c.email.toLowerCase() : null;
       const uid = Number(run('INSERT INTO users(name,pw,email,verified) VALUES(?,?,?,1)', name, hash, email).lastInsertRowid);
       run('INSERT INTO ids VALUES(?,?,?)', key, c.sub, uid);
+      run('UPDATE users SET quota=? WHERE id=?', Number(setting('default_quota') || 20), uid);
+      if (inviter) run('UPDATE users SET invited_by=? WHERE id=?', inviter, uid);
       return back(res, `Account ${name} created. You can sign in once it is approved.`);
     }
     const u = linked && one('SELECT * FROM users WHERE id=?', linked.uid);
-    if (!u) return back(res, `No CrateDrop account is linked to that ${p.label} account. Sign in with your password, then link it under the cog.`);
+    if (!u) return back(res, `No CRATE account is linked to that ${p.label} account. Sign in with your password, then link it under the cog.`);
     if (u.status !== 'active') return back(res, u.status === 'pending' ? 'Waiting for approval' : 'Account disabled');
     if (u.mfa) {
       const ticket = random();
@@ -168,11 +171,11 @@ module.exports = (app, { db, fail, me, run, one, admin, limit, sha, random, hash
   });
 
   app.get('/api/app-version', (req, res) => res.json({ version: VERSION }));
-  app.get('/app/CrateDrop.exe', (req, res) => {
+  app.get('/app/CRATE.exe', (req, res) => {
     me(req);
-    const url = setting('app_url') || base, exe = path.join(__dirname, 'dist', 'CrateDrop.exe');
+    const url = setting('app_url') || base, exe = path.join(__dirname, 'dist', 'CRATE.exe');
     if (!url || !fs.existsSync(exe)) fail(404, 'The admin has not set up the Windows app yet');
-    res.attachment('CrateDrop.exe').send(Buffer.concat([fs.readFileSync(exe), Buffer.from('\nCDURL:' + url)]));
+    res.attachment('CRATE.exe').send(Buffer.concat([fs.readFileSync(exe), Buffer.from('\nCDURL:' + url)]));
   });
   return { step };
 };

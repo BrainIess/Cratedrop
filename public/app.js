@@ -177,7 +177,7 @@ async function home() {
     return app.replaceChildren(h('div', { className: 'landing' },
       h('section', { className: 'card' },
         h('h1', { textContent: 'Share files with your own people' }),
-        h('p', { textContent: 'CrateDrop is a private, self-hosted place for friends and family to swap files, big and small. Files live on our own server, not a commercial cloud.' }),
+        h('p', { textContent: 'CRATE is a private, self-hosted place for friends and family to swap files, big and small. Files live on our own server, not a commercial cloud.' }),
         point('Your own folders', 'Upload, tag, add notes and keep things organised.'),
         point('Sharing', 'Share your files with a person, a group or everyone, without copying them.'),
         point('Chat', 'Message everyone, a group or one person.'),
@@ -187,7 +187,7 @@ async function home() {
         form('Sign in', [['name', 'Username'], ['password', 'Password', 'password']], 'Sign in', signIn), providerButtons('login'),
         h('section', { className: 'card' },
           btn('Forgot password?', async () => forgot()),
-          h('p', { textContent: 'No account yet? CrateDrop is invite only. Contact your admin for an invite link.' })))));
+          h('p', { textContent: 'No account yet? CRATE is invite only. Contact your admin for an invite link.' })))));
   }
   view = 'home'; hidePop();
   const social = await api('/api/social');
@@ -394,7 +394,7 @@ async function adminPage() {
         btn(u.staff ? 'Admin role: yes' : 'Admin role: no', () => set(u, { staff: !u.staff })),
         btn('Reset password', async () => { const password = prompt('New password: 10+ characters with a capital, number and symbol'); if (password) await set(u, { password }); })),
       ...u.files.map(f => fileRow(u.id, f, u.name)))),
-    signinAdmin(), chatAdmin(),
+    toolsSection(), signinAdmin(), chatAdmin(),
     holdingSection(d.hold, d.holdWarnGB),
     backupSection(),
     section('Public links', ...d.links.map(l => track(row(`${l.name} by ${l.owner}`, h('small', { textContent: l.downloads + ' downloads' }),
@@ -403,6 +403,7 @@ async function adminPage() {
     section('Version 1 shares', ...d.old.map(s => row(s.title, copy((d.base || location.origin) + '/s/' + s.id),
       btn('Delete', async () => { if (confirm('Delete this share and its files?')) await act(del('/api/shares/' + s.id)); })))));
   apply();
+  tabbed('admin', [['Overview', /^Admin( tools)?$|Backups/], ['People', /\((active|pending|disabled)\)|\(dummy/], ['Messages', /Messages/], ['Sign-in and app', /Sign-in/]], 'Files and logs');
 }
 
 async function linkPage(id) {
@@ -417,6 +418,7 @@ async function linkPage(id) {
     f.files.length ? h('a', { className: 'btn', href: '/d/f/' + id, textContent: 'Download all as ZIP' }) : h('p', { textContent: 'This folder is empty.' })));
   app.replaceChildren(h('section', { className: 'card pill' },
     h('img', { src: '/logo.svg', alt: '' }),
+    h('small', { textContent: 'CRATE - Self-hosted file storage' }),
     h('h1', { textContent: f.name }),
     h('p', { textContent: `${size(f.size)} · Shared by ${f.owner}` + (f.expires ? ` · Expires ${new Date(f.expires).toLocaleDateString()}` : '') }),
     f.note && h('p', { textContent: f.note }),
@@ -452,10 +454,14 @@ function settings(me) {
     section('Background', pick('theme', 'Colour', Object.keys(THEMES)), pick('on', 'Animation', ['On', 'Off'])),
     form(me.email ? 'Change email: ' + me.email : 'Add email', [['email', 'New email', 'email'], ['password', 'Current password', 'password']], 'Send confirmation',
       async v => { await post('/api/email', v); sent(); }),
-    me.staff ? section('Admin: invite someone', form('Invite by email', [['email', 'Their email', 'email']], 'Send invite', async v => { await post('/api/invite-email', v); alert('Invite sent. IT still approves the account.'); })) : '',
+    me.staff ? section('Admin: invite someone', form('Invite by email', [['email', 'Their email', 'email']], 'Send invite', async v => { await post('/api/invite-email', v); alert('Invite sent. Approve them here once they sign up.'); }),
+      btn('Create invite link', async () => { const url = location.origin + '/join/' + (await post('/api/staff/invite-link')).token; prompt('Single use, expires in 7 days', url); }),
+      ...me.pending.map(p => row(p.name + (p.verified ? '' : ' (email not confirmed)'),
+        btn('Approve', async () => { await post('/api/staff/approve', { uid: p.id, ok: true }); home(); }, ''),
+        btn('Reject', async () => { await post('/api/staff/approve', { uid: p.id, ok: false }); home(); })))) : '',
     section('Support', h('a', { className: 'btn', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' })),
     section('Sound', mute),
-    profileSection(), securitySection(), devicesSection(),
+    profileSection(), securitySection(), appSection(), devicesSection(),
     section('Help', btn('Show quick guide', async () => { localStorage.removeItem('cd_guide'); home(); })),
     section('Install on your device', h('p', { textContent: 'iPhone or iPad: open this site in Safari, press Share, then Add to Home Screen. Android or computer: use Install app, or your browser menu.' })),
     section('Signed in as ' + me.name,
@@ -465,7 +471,9 @@ function settings(me) {
       btn('Download my data', async () => { if (confirm('Download a zip of your account details and files?')) location.href = '/api/export'; }),
       btn('Delete all personal data', async () => { if (confirm('Permanently delete your files, links, notes, email and preferences? Your login stays. Copies that other people saved stay with them, labelled with your username.')) { await post('/api/wipe'); localStorage.removeItem('cd_prefs'); location.reload(); } }),
       btn('Delete account', async () => { if (confirm(ACCOUNT_DELETE_NOTICE)) { await post('/api/delete-account'); sent(); } })));
+  tabbed('settings', [['Account', /email|Signed in|Profile|^Account/i], ['Display and sound', /Background|Sound/], ['Security', /two-factor|devices/i], ['Admin', /^Admin/], ['App', /Windows app/]], 'Help');
 }
+versionTag(kind).catch(() => {});
 if (kind === 's') sharePage(id);
 else if (kind === 'f') linkPage(id);
 else if (kind === 'admin') adminPage();

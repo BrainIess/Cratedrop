@@ -195,6 +195,7 @@ function startChat() {
   chatButton = h('button', { className: 'quiet', textContent: 'Chat', onclick: () => { chatOpen = null; chatView().catch(e => alert(e.message)); } });
   const bell = h('button', { className: 'quiet', textContent: '🔔', ariaLabel: 'Notifications', onclick: () => inbox().catch(e => alert(e.message)) });
   cog.before(chatButton, bell);
+  whatsNew().catch(() => {});
   const tick = async () => {
     try {
       const d = await api('/api/chat'), n = d.channels.reduce((t, c) => t + c.unread, 0);
@@ -262,54 +263,69 @@ async function chatView() {
     if (key === last) return;
     const log = parts.log, near = !last || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     last = key;
-    const attachment = m => {
-      if (!m.ref) return '';
-      const url = m.owner === data.me.id ? `/d/box/me?name=${encodeURIComponent(m.ref)}` : `/d/s?owner=${m.owner}&name=${encodeURIComponent(m.ref)}`;
-      return h('div', { className: 'attach' }, isImage(m.ref) ? h('img', { className: 'gif', src: url, alt: m.ref }) : '',
-        h('a', { href: url + (m.owner === data.me.id ? '' : '&dl=1'), textContent: '📎 ' + m.ref }), m.note && h('small', { textContent: m.note }));
-    };
+    const attachment = m => m.files.map(f => {
+      if (f.gone) return h('div', { className: 'gone', textContent: `${f.who} deleted this file` });
+      const own = f.owner === data.me.id, url = own ? `/d/box/me?name=${encodeURIComponent(f.name)}` : `/d/s?owner=${f.owner}&name=${encodeURIComponent(f.name)}`;
+      return h('div', { className: 'attach' }, isImage(f.name) ? h('img', { className: 'gif', src: url, alt: f.name }) : '',
+        h('a', { href: url + (own ? '' : '&dl=1'), textContent: '📎 ' + f.name }), f.note && h('small', { textContent: f.note }));
+    });
     log.replaceChildren(got.messages.length >= limit ? btn('Show older messages', async () => { limit += 200; last = ''; await load(); }) : '',
       ...got.messages.map(m => h('div', { className: 'dm' },
         avatar(m.uid, m.who, m.uid === data.me.id ? data.me.avatar : data.channels.find(x => x.person === m.uid)?.avatar),
         h('div', {}, h('div', {}, h('b', { textContent: m.who }), h('time', { textContent: ago(m.at), title: new Date(m.at).toLocaleString(), dateTime: new Date(m.at).toISOString() })),
           m.text && h('div', { className: 'said', textContent: m.text }), m.gif ? h('img', { className: 'gif', src: '/api/chat/gif/' + m.id, alt: 'GIF' }) : '',
-          m.url ? h('img', { className: 'gif', src: m.url, alt: 'GIF from GIPHY' }) : '', attachment(m)),
+          m.url ? h('img', { className: 'gif', src: m.url, alt: 'GIF from GIPHY' }) : '', ...attachment(m)),
         (m.uid === data.me.id || got.moderate) ? h('button', { className: 'quiet x', textContent: '✕', ariaLabel: 'Delete message', onclick: async () => { if (confirm('Delete this message?')) { await del('/api/chat/messages/' + m.id); await load(); } } }) : '')));
     if (near) log.scrollTop = log.scrollHeight;
   }
   const safe = fn => async () => { try { await fn(); } catch (e) { play('error'); alert(e.message); } };
-  // Gives this chat access to one of your files, then posts it. Existing shares are kept.
-  async function sendFile(name) {
-    const channel = chatOpen, [kind, x, y] = channel.split(':');
-    const target = kind === 'd' ? 'u:' + (Number(x) === data.me.id ? y : x) : channel;
-    const current = ((await api('/api/social')).mine[name] || []).map(t => t.target);
-    if (!current.includes(target)) await post('/api/share', { name, targets: [...current, target] });
-    await post('/api/chat/messages', { channel, file: { owner: data.me.id, name } });
-    play('file');
-    await load();
+  let draft = [], strip, sending = false;
+  const target = () => { const [kind, x, y] = chatOpen.split(':'); return kind === 'd' ? 'u:' + (Number(x) === data.me.id ? y : x) : chatOpen; };
+  function showDraft() {
+    for (const img of strip.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    strip.replaceChildren(...draft.map((item, i) => h('div', { className: 'chip' },
+      item.file && item.file.type.startsWith('image/') ? h('img', { src: URL.createObjectURL(item.file), alt: '' }) : '',
+      h('span', { textContent: item.name }), h('button', { className: 'quiet x', textContent: '✕', ariaLabel: 'Remove ' + item.name, onclick: () => { if (!sending) { draft.splice(i, 1); showDraft(); } } }))));
   }
+  function stage(items) {
+    if (draft.length + items.length > 10) alert('Up to 10 attachments per message');
+    draft.push(...items.slice(0, 10 - draft.length)); showDraft();
+  }
+  const stageFiles = files => stage([...files].map(file => ({ file, name: file.name || 'image.png' })));
   async function fromMyFiles() {
     const { files } = await api('/api/me');
     const list = h('div', { className: 'dropbody' }, ...files.map(f => h('button', { className: 'quiet', textContent: `${f.name} (${size(f.size)})`,
-      onclick: safe(async () => { list.closest('dialog').close(); await sendFile(f.name); }) })), !files.length ? h('small', { textContent: 'You have no files yet.' }) : '');
+      onclick: () => { list.closest('dialog').close(); stage([{ name: f.name }]); } })), !files.length ? h('small', { textContent: 'You have no files yet.' }) : '');
     modal('Share from my files', list);
   }
-  function uploadAndSend() {
-    const pick = h('input', { type: 'file' });
-    pick.onchange = safe(async () => {
-      const file = pick.files[0];
-      if (!file) return;
-      const names = new Set((await api('/api/me')).files.map(f => f.name)), dot = file.name.lastIndexOf('.');
-      let name = file.name.replace(/[<>:"/\\|?*]/g, '_');
+  function pickFiles() {
+    const pick = h('input', { type: 'file', multiple: true });
+    pick.onchange = () => stageFiles(pick.files);
+    pick.click();
+  }
+  // Nothing is uploaded or shared until Send. Then the text and every attachment go as one message.
+  async function submit(text) {
+    const channel = chatOpen, to = target(), progress = parts.progress;
+    for (const item of draft) {
+      if (!item.file) continue;
+      const names = new Set((await api('/api/me')).files.map(f => f.name)), dot = item.name.lastIndexOf('.');
+      let name = item.name.replace(/[<>:"/\\|?*]/g, '_').replace(/^\.+/, '') || 'image.png';
       const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
       for (let i = 2; names.has(name); i++) name = `${stem} (${i})${ext}`;
       uploading++;
-      const ok = await upload('/api/up/me', new File([file], name), parts.progress);
+      const ok = await upload('/api/up/me', new File([item.file], name, { type: item.file.type }), progress);
       uploading--;
-      if (!ok) play('error');
-      if (ok) { await sendFile(name); parts.progress.replaceChildren(); }
-    });
-    pick.click();
+      if (!ok) throw new Error('Upload did not finish. Your message has not been sent.');
+      delete item.file; item.name = name; // a retry will not upload it again
+    }
+    const mine = (await api('/api/social')).mine;
+    for (const item of draft) {
+      const current = (mine[item.name] || []).map(t => t.target);
+      if (!current.includes(to)) await post('/api/share', { name: item.name, targets: [...current, to] });
+    }
+    await post('/api/chat/messages', { channel, text, files: draft.map(item => ({ owner: data.me.id, name: item.name })) });
+    play(draft.length ? 'file' : 'send');
+    draft = []; showDraft(); progress.replaceChildren();
   }
   async function open(id) {
     chatOpen = id; last = ''; limit = 200; parts = null; newest = null;
@@ -318,7 +334,20 @@ async function chatView() {
     const text = h('input', { placeholder: 'Message', maxLength: 1000, ariaLabel: 'Message' }), gif = h('input', { type: 'file', accept: 'image/gif', hidden: true });
     const tray = h('div', { className: 'tray', hidden: true });
     const toggle = (kind, items) => () => { const same = tray.dataset.kind === kind && !tray.hidden; tray.dataset.kind = kind; tray.hidden = same; tray.replaceChildren(...items()); };
-    const send = safe(async () => { if (!text.value.trim()) return; await post('/api/chat/messages', { channel: chatOpen, text: text.value }); play('send'); text.value = ''; tray.hidden = true; await load(); });
+    draft = []; strip = h('div', { className: 'strip' });
+    const send = safe(async () => {
+      if (sending || (!text.value.trim() && !draft.length)) return;
+      sending = true; tray.hidden = true;
+      try { await submit(text.value); text.value = ''; } finally { sending = false; }
+      await load();
+    });
+    text.onpaste = e => {
+      const images = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/'));
+      if (!images.length) return;
+      e.preventDefault();
+      if (it) return alert('Attachments cannot be sent to IT');
+      stageFiles(images);
+    };
     text.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) send(); };
     gif.onchange = safe(async () => {
       const f = gif.files[0]; gif.value = '';
@@ -328,9 +357,9 @@ async function chatView() {
     });
     const tool = (label, title, onclick) => h('button', { className: 'quiet tool', textContent: label, title, ariaLabel: title, onclick });
     parts = { title: h('span', { className: 'title' }), kept: h('small'), log: h('div', { className: 'log' }), progress: h('div') };
-    root.replaceChildren(h('div', { className: 'top' }, tool('←', 'Back to messages', () => open(null)), parts.title), parts.kept, parts.log, parts.progress, tray,
+    root.replaceChildren(h('div', { className: 'top' }, tool('←', 'Back to messages', () => open(null)), parts.title), parts.kept, parts.log, parts.progress, strip, tray,
       h('div', { className: 'composer' },
-        it ? '' : tool('＋', 'Attach a file', toggle('file', () => [btn('Share from my files', safe(fromMyFiles)), btn('Attach file (uploads and shares)', async () => uploadAndSend())])),
+        it ? '' : tool('＋', 'Attach a file', toggle('file', () => [btn('Share from my files', safe(fromMyFiles)), btn('Attach files or images', async () => pickFiles())])),
         text, tool('GIF', 'Send a GIF', safe(async () => data.giphy ? giphyPicker(data.giphy, gif, async url => { try { await post('/api/chat/messages', { channel: chatOpen, url }); } catch (e) { play('error'); throw e; }
           play('send'); await load(); }) : gif.click())),
         tool('😊', 'Emoji', toggle('emoji', () => EMOJI.map(e => tool(e, e, () => { text.value += e; text.focus(); })))),

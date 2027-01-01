@@ -242,6 +242,6 @@ app.use((err, req, res, next) => {
   if (status === 500) console.error(err);
   res.status(status).json({ error: status === 500 ? 'Server error' : err.message });
 });
-const server = app.listen(Number(E.PORT || 8080), () => console.log('CrateDrop listening'));
+const server = app.listen(Number(E.PORT || 8080), () => console.log('CRATE listening'));
 server.requestTimeout = 0;
 app.listen(ADMIN_PORT, () => console.log('Admin on port ' + ADMIN_PORT)).requestTimeout = 0; // slow links need longer than Node's 5 minute default

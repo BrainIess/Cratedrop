@@ -1,6 +1,8 @@
-<p align="center"><img src="docs/banner.svg" alt="CrateDrop" width="720"></p>
+<p align="center"><img src="docs/banner.svg" alt="CRATE" width="720"></p>
 
-# CrateDrop (v1.7.0)
+# CRATE (v1.9.0)
+
+Self-hosted file storage. Formerly CrateDrop: database, folder and Docker names are unchanged so upgrades keep your data.
 
 Self-hosted file sharing and chat for friends, family and small teams. Beta software: back up your data and test before relying on it.
 
@@ -19,7 +21,7 @@ Self-hosted file sharing and chat for friends, family and small teams. Beta soft
 - File request links (upload only), file versions (last 5) and comments.
 - Daily backups to `BACKUP_DIR`.
 
-- IT can give a user the Admin role, which lets them invite people by email. IT still approves accounts.
+- IT can give a user the Admin role, which lets them invite people by email. Admins approve the people they invite, and IT can approve anyone.
 
 ## Install
 1. Install Docker (Docker Desktop on Windows).

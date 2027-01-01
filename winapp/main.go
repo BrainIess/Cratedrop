@@ -1,4 +1,4 @@
-// CrateDrop for Windows: opens your server in its own Edge or Chrome window. The server appends its address to this file.
+// CRATE for Windows: opens your server in its own Edge or Chrome window. The server appends its address to this file.
 package main
 
 import (
@@ -17,7 +17,7 @@ var version = "dev"
 
 func say(text string) {
 	t, _ := syscall.UTF16PtrFromString(text)
-	c, _ := syscall.UTF16PtrFromString("CrateDrop")
+	c, _ := syscall.UTF16PtrFromString("CRATE")
 	syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), 0x40)
 }
 
@@ -27,7 +27,7 @@ func main() {
 	marker := []byte("\nCD" + "URL:")
 	i := bytes.LastIndex(data, marker)
 	if i < 0 {
-		say("Download this app from your CrateDrop site so it knows where to connect.")
+		say("Download this app from your CRATE site so it knows where to connect.")
 		return
 	}
 	url := string(data[i+len(marker):])
@@ -35,7 +35,7 @@ func main() {
 	if r, err := client.Get(url + "/api/app-version"); err == nil {
 		var v struct{ Version string }
 		if json.NewDecoder(r.Body).Decode(&v) == nil && v.Version != "" && v.Version != version {
-			say("A newer app is available. Download it again from Settings in CrateDrop.")
+			say("A newer app is available. Download it again from Settings in CRATE.")
 		}
 		r.Body.Close()
 	}

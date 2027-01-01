@@ -15,6 +15,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     db.exec('CREATE TABLE friends(a INTEGER, b INTEGER, ok INTEGER, PRIMARY KEY(a,b))');
     for (const r of all("SELECT DISTINCT channel FROM msgs WHERE channel LIKE 'd:%'")) { const [, a, b] = r.channel.split(':'); run('INSERT OR IGNORE INTO friends VALUES(?,?,1)', Number(a), Number(b)); }
   }
+  try { db.exec('ALTER TABLE msgs ADD files TEXT'); } catch {}
   const holdDir = path.join(SHARES, '_hold');
   const describe = t => t === 'all' ? 'Everyone' : t[0] === 'g' ? 'group ' + (one('SELECT name FROM groups_ WHERE id=?', Number(t.slice(2)))?.name || '?')
     : one('SELECT name FROM users WHERE id=?', Number(t.slice(2)))?.name || '?';
@@ -115,7 +116,7 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     res.json({ ok: true });
   });
   // A saved copy is independent of the original. A hard link avoids using more disk where the drive supports it,
-  // which is safe because CrateDrop never rewrites a finished file.
+  // which is safe because CRATE never rewrites a finished file.
   app.post('/api/save', async (req, res) => {
     const u = me(req), name = safeName(req.body.name), bucket = req.body.box === 'shared';
     const owner = bucket ? one('SELECT uid FROM shared WHERE name=?', name)?.uid : Number(req.body.owner);
@@ -256,25 +257,26 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     if (!may(u, ch)) fail(404, 'Chat not found');
     const messages = all('SELECT * FROM (SELECT * FROM msgs WHERE channel=? AND at>? ORDER BY id DESC LIMIT ?) ORDER BY id', ch, cutoff(), Math.min(Number(req.query.limit) || 200, 100000));
     if (messages.length) run('INSERT OR REPLACE INTO reads VALUES(?,?,?)', u.id, ch, messages.at(-1).id);
-    res.json({ messages: messages.map(m => m.ref ? { ...m, note: noteOf(m.owner, m.ref) } : m), moderate: moderates(u, ch), days: days() });
+    res.json({ messages: messages.map(m => ({ ...m, files: attached(m).map(f => describeFile(f)) })), moderate: moderates(u, ch), days: days() });
   });
   app.post('/api/chat/messages', (req, res) => {
     const u = me(req), ch = String(req.body.channel), text = String(req.body.text || '').trim();
     if (text.length > 1000) fail(400, 'Messages are limited to 1,000 characters');
-    const f = req.body.file;
-    let owner = null, ref = null;
-    if (f) { // only files already shared with this chat
-      owner = Number(f.owner); ref = safeName(f.name);
-      const [kind, x, y] = ch.split(':');
+    const [kind, x, y] = ch.split(':');
+    const files = [].concat(req.body.files || []).slice(0, 10).map(f => {
+      const owner = Number(f.owner), name = safeName(f.name); // only files already shared with this chat
       const wanted = kind === 'd' ? 'u:' + (Number(x) === owner ? y : x) : ch;
-      if (!one('SELECT 1 AS x FROM grants_ WHERE owner=? AND name=? AND target=?', owner, ref, wanted) || (kind === 'd' && ![Number(x), Number(y)].includes(owner)))
+      if (!one('SELECT 1 AS x FROM grants_ WHERE owner=? AND name=? AND target=?', owner, name, wanted) || (kind === 'd' && ![Number(x), Number(y)].includes(owner)))
         fail(400, 'Share that file with this chat first');
-    }
+      return { owner, name };
+    });
+    const owner = files[0]?.owner ?? null, ref = files[0]?.name ?? null;
     const url = String(req.body.url || '');
     if (url && !(giphyKey() && url.length < 500 && /^https:\/\/(media\d*|i)\.giphy\.com\/[\w\-\/.]+\.gif(\?[\w=&.%-]*)?$/.test(url))) fail(400, 'That GIF cannot be sent');
     if (!text && !ref && !url) fail(400, 'Type a message');
     const id = post(u, ch, { text, owner, ref });
     if (url) run('UPDATE msgs SET url=? WHERE id=?', url, id);
+    if (files.length) run('UPDATE msgs SET files=? WHERE id=?', JSON.stringify(files), id);
     res.json({ ok: true });
   });
   async function body(req, max, magic) {
@@ -407,7 +409,23 @@ module.exports = (app, { db, fail, me, run, one, all, folder, send, safeName, no
     CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, name TEXT, size INTEGER, at INTEGER);
     CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, name TEXT, uid INTEGER, who TEXT, text TEXT, at INTEGER)`);
   const versionFile = v => path.join(folder(v.uid), '.versions', String(v.id));
+  const attached = m => m.files ? JSON.parse(m.files) : m.ref ? [{ owner: m.owner, name: m.ref }] : [];
+  function describeFile(f) {
+    const who = one('SELECT name FROM users WHERE id=?', f.owner)?.name || 'User';
+    if (f.gone || size(f.owner, f.name) === null) return { gone: true, who };
+    return { ...f, who, note: noteOf(f.owner, f.name) };
+  }
+  // Marked at deletion time, so a later file with the same name never takes an old message's place.
+  function markDeleted(uid, name) {
+    for (const m of all('SELECT id,owner,ref,files FROM msgs WHERE ref IS NOT NULL')) {
+      const list = attached(m);
+      let hit = false;
+      for (const f of list) if (f.owner === uid && (name === undefined || f.name === name) && !f.gone) { f.gone = true; hit = true; }
+      if (hit) run('UPDATE msgs SET files=? WHERE id=?', JSON.stringify(list), m.id);
+    }
+  }
   function forgetExtras(uid, name) {
+    markDeleted(uid, name);
     const where = name === undefined ? ['uid=?', [uid]] : ['uid=? AND name=?', [uid, name]];
     for (const v of all('SELECT * FROM versions WHERE ' + where[0], ...where[1])) fs.rmSync(versionFile(v), { force: true });
     run('DELETE FROM versions WHERE ' + where[0], ...where[1]);

@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.9.0
+- CrateDrop is now CRATE, with a new icon and link preview.
+- Settings are organised into tabs, and the sign-in layout is fixed.
+- Admin panel tabs and tools: announcements, default storage limit, test email, sign out an account, audit log download.
+
+## v1.8.0
+- The version number is shown in the corner.
+- A What's new popup lists everything added since your last visit.
+- Admins and IT can read the full change log.
+
+## v1.7.1
+- Dialogs have a sensible width on large screens.
+- Chat holds images and files until you press Send, supports paste, and sends them with the text as one message.
+- Deleted shared files show a placeholder.
+- Admins can invite by email or link and approve their own invitees. All recorded in the audit log.
+
 ## v1.7.0
 - Sounds for sending, receiving, errors, files and notifications.
 - Pages, lists and the bell update live.

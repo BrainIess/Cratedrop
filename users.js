@@ -59,7 +59,7 @@ module.exports = (app, c) => {
     const hook = process.env.DISCORD_WEBHOOK, to = process.env.ADMIN_EMAIL;
     if (hook?.startsWith('https://')) fetch(hook, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: text.slice(0, 500), allowed_mentions: { parse: [] } }) }).catch(e => console.error('Discord failed:', e.message));
-    if (to && mailer) mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject: 'CrateDrop alert', text }).catch(e => console.error('Email failed:', e.message));
+    if (to && mailer) mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject: 'CRATE alert', text }).catch(e => console.error('Email failed:', e.message));
   }
   let social, auth;
   db.exec('CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, uid INTEGER, agent TEXT, ip TEXT, at INTEGER)');
@@ -85,6 +85,8 @@ module.exports = (app, c) => {
   db.exec('CREATE TABLE IF NOT EXISTS scans(box TEXT, name TEXT, size INTEGER, mtime INTEGER, result TEXT, PRIMARY KEY(box,name))');
   const scanOf = (box, name) => db.prepare('SELECT result FROM scans WHERE box=? AND name=?').get(String(box), name)?.result || '';
   try { db.exec('ALTER TABLE users ADD staff INTEGER DEFAULT 0'); } catch {}
+  for (const q of ['ALTER TABLE invites ADD inviter INTEGER', 'ALTER TABLE users ADD invited_by INTEGER']) try { db.exec(q); } catch {}
+  try { db.exec('ALTER TABLE users ADD seen_version TEXT'); } catch {}
   const one = (q, ...a) => db.prepare(q).get(...a), all = (q, ...a) => db.prepare(q).all(...a), run = (q, ...a) => db.prepare(q).run(...a);
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const random = () => crypto.randomBytes(16).toString('base64url');
@@ -123,7 +125,7 @@ module.exports = (app, c) => {
     run('DELETE FROM tokens WHERE (uid=? AND kind=?) OR expires<?', uid, kind, Date.now());
     run('INSERT INTO tokens VALUES(?,?,?,?,?)', sha(token), uid, kind, email, Date.now() + (kind === 'confirm' ? 24 : 1) * 36e5);
     mailer.sendMail({ from: E.MAIL_FROM || E.SMTP_USER, to: email,
-      subject: 'CrateDrop: ' + { reset: 'set a new password', confirm: 'confirm your email', delete: 'confirm account deletion' }[kind],
+      subject: 'CRATE: ' + { reset: 'set a new password', confirm: 'confirm your email', delete: 'confirm account deletion' }[kind],
       text: `${base}/${kind}/${token}\n\nThis link works once and expires in ${kind === 'confirm' ? '24 hours' : '1 hour'}. If you did not ask for it, ignore this email.` })
       .catch(err => console.error('Email failed:', err.message));
   }
@@ -175,13 +177,31 @@ module.exports = (app, c) => {
     res.json({ ok: true });
   });
 
+  const record = (uid, who, what) => run("INSERT INTO audit VALUES(?,?,?,?,'invite',0)", Date.now(), uid, who, what);
+  const staff = req => { const u = me(req); if (!u.staff) fail(403, 'Only admins can do that'); return u; };
+  app.post('/api/staff/invite-link', (req, res) => {
+    const u = staff(req), token = random();
+    limit('invite|' + u.id, 20);
+    run('INSERT INTO invites(hash,expires,inviter) VALUES(?,?,?)', sha(token), Date.now() + 7 * 864e5, u.id);
+    record(u.id, u.name, 'Invite link created');
+    res.json({ token });
+  });
+  app.post('/api/staff/approve', (req, res) => {
+    const u = staff(req), t = one("SELECT id,name,verified FROM users WHERE id=? AND invited_by=? AND status='pending'", Number(req.body.uid), u.id) || fail(404, 'Not found');
+    if (req.body.ok) {
+      if (!t.verified) fail(400, 'They have not confirmed their email yet');
+      run("UPDATE users SET status='active' WHERE id=?", t.id);
+    } else run('DELETE FROM users WHERE id=?', t.id);
+    record(u.id, u.name, `${req.body.ok ? 'Approved' : 'Rejected'} ${t.name}`);
+    res.json({ ok: true });
+  });
   async function emailInvite(raw, uid, who) {
     const site = (process.env.PUBLIC_URL || '').replace(/\/+$/, ''), email = cleanEmail(raw);
     if (!mailer || !site) fail(400, 'Email and PUBLIC_URL need to be set up first');
     const token = random();
-    run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
-    await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: email, subject: `${who} has invited you to join CrateDrop`,
-      text: `${who} has invited you to join CrateDrop.\n\n${site}/join/${token}\n\nThis link works once and expires in 7 days.` });
+    run('INSERT INTO invites(hash,expires,inviter) VALUES(?,?,?)', sha(token), Date.now() + 7 * 864e5, uid || null);
+    await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: email, subject: `${who} has invited you to join CRATE`,
+      text: `${who} has invited you to join CRATE.\n\n${site}/join/${token}\n\nThis link works once and expires in 7 days.` });
     run("INSERT INTO audit VALUES(?,?,?,?,'invite',0)", Date.now(), uid, who, 'Invite sent to ' + email);
   }
   app.post('/api/admin/invite-email', admin, async (req, res) => { await emailInvite(req.body.email, 0, 'IT'); res.json({ ok: true }); });
@@ -193,7 +213,8 @@ module.exports = (app, c) => {
   });
   app.post('/api/invites', admin, (req, res) => {
     const token = random();
-    run('INSERT INTO invites VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
+    run('INSERT INTO invites(hash,expires) VALUES(?,?)', sha(token), Date.now() + 7 * 864e5);
+    record(0, 'IT', 'Invite link created');
     res.json({ token });
   });
   app.post('/api/join/:token', async (req, res) => {
@@ -205,11 +226,14 @@ module.exports = (app, c) => {
     if (one('SELECT 1 AS x FROM users WHERE name=?', name)) fail(409, 'That username is taken');
     const email = mailer ? cleanEmail(req.body.email) : null;
     if (email) taken(email);
+    const inviter = one('SELECT inviter FROM invites WHERE hash=?', sha(req.params.token))?.inviter;
     if (!run('DELETE FROM invites WHERE hash=? AND expires>?', sha(req.params.token), Date.now()).changes)
       fail(410, 'This invite has been used or has expired');
     const added = run('INSERT INTO users(name,pw,email,verified) VALUES(?,?,?,?)', name, pw, email, email ? 0 : 1);
+    run('UPDATE users SET quota=? WHERE id=?', Number(one("SELECT val FROM settings WHERE key='default_quota'")?.val || 20), Number(added.lastInsertRowid));
+    if (inviter) { run('UPDATE users SET invited_by=? WHERE id=?', inviter, Number(added.lastInsertRowid)); run("INSERT INTO notifs(uid,kind,text,at) VALUES(?,'request',?,?)", inviter, `${name} signed up. Approve them under the cog.`, Date.now()); }
     if (email) sendLink(Number(added.lastInsertRowid), 'confirm', email);
-    notify(`CrateDrop: ${name} signed up and needs approval.`);
+    notify(`CRATE: ${name} signed up and needs approval.`);
     res.json({ ok: true });
   });
   const dummy = bcrypt.hashSync(random(), 12);
@@ -238,7 +262,7 @@ module.exports = (app, c) => {
     const foldersOf = box => all('SELECT name FROM folders WHERE box=?', String(box)).map(f => f.name);
     const approvals = { mine: all('SELECT name,status FROM origin WHERE box=? AND approver IS NOT NULL', String(u.id)),
       requests: all("SELECT o.box, o.name, x.name AS who FROM origin o JOIN users x ON x.id=CAST(o.box AS INTEGER) WHERE o.approver=? AND o.status='pending'", u.id) };
-    res.json({ staff: !!u.staff, approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
+    res.json({ pending: u.staff ? all("SELECT id,name,verified FROM users WHERE invited_by=? AND status='pending'", u.id) : [], staff: !!u.staff, approvals, folders: { me: foldersOf(u.id), shared: foldersOf('shared') }, prefs: JSON.parse(u.prefs || 'null'), email: u.email, mail: !!mailer, id: u.id, name: u.name, quota: u.quota, files: await list(u.id), shared: (await sharedList()).map(f => ({ ...f, isNew: !!u.prev && f.at > u.prev && f.uid !== u.id })),
       sharedQuota: Number(process.env.SHARED_QUOTA_GB || 100), bin: all("SELECT id,box,name,at,size FROM bin WHERE uid=? ORDER BY at DESC", u.id),
       links: all('SELECT id,name,folder,downloads,max,expires FROM links WHERE uid=?', u.id) });
   });
@@ -280,7 +304,7 @@ module.exports = (app, c) => {
       await pipeline(req, async function* (src) {
         for await (const chunk of src) { if ((got += chunk.length) > t.size) fail(413, 'Too much data'); yield chunk; }
       }, fs.createWriteStream(t.part, { flags: 'a' }));
-      if (got === t.size) { await fsp.rename(t.part, t.final); run('DELETE FROM origin WHERE box=? AND name=?', String(t.shared ? 'shared' : t.u.id), t.name); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); if (t.shared) notify(`CrateDrop: ${t.u.name} added ${t.name} to the shared bucket.`); }
+      if (got === t.size) { await fsp.rename(t.part, t.final); run('DELETE FROM origin WHERE box=? AND name=?', String(t.shared ? 'shared' : t.u.id), t.name); log(t.u.id, t.u.name, t.name, t.shared ? 'shared' : 'private', t.size); if (t.shared) notify(`CRATE: ${t.u.name} added ${t.name} to the shared bucket.`); }
       res.json({ offset: got });
     } finally { busy.delete(t.final); }
   });
@@ -501,6 +525,8 @@ module.exports = (app, c) => {
     const id = Number(req.params.id), b = req.body;
     if (b.status === 'active' && one('SELECT verified FROM users WHERE id=?', id)?.verified === 0) fail(400, 'They have not confirmed their email yet');
     if (b.staff !== undefined) run('UPDATE users SET staff=? WHERE id=?', b.staff ? 1 : 0, id);
+    if (b.staff === false) run('DELETE FROM invites WHERE inviter=?', id);
+    if (b.status === 'active') record(0, 'IT', 'Approved ' + one('SELECT name FROM users WHERE id=?', id)?.name);
     if (b.password) run('DELETE FROM tokens WHERE uid=?', id);
     if (['active', 'disabled'].includes(b.status)) run('UPDATE users SET status=? WHERE id=?', b.status, id);
     if (b.status === 'disabled') run('DELETE FROM links WHERE uid=?', id);
@@ -548,7 +574,7 @@ module.exports = (app, c) => {
   const esc = s => String(s).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
   const human = n => { let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]; };
   app.get(['/f/:id', '/r/:id'], async (req, res) => {
-    let title = 'CrateDrop', text = 'Private file sharing';
+    let title = 'CRATE', text = 'Self-hosted file storage';
     try {
       if (req.path.startsWith('/r/')) {
         const r = one('SELECT r.title, u.name FROM requests r JOIN users u ON u.id=r.uid WHERE r.id=? AND r.expires>?', req.params.id, Date.now());
@@ -561,10 +587,45 @@ module.exports = (app, c) => {
       }
     } catch {} // closed or unknown links get the plain card
     const site = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
-    const tags = Object.entries({ 'og:site_name': 'CrateDrop', 'og:title': title, 'og:description': text, 'og:url': site + req.path, 'og:image': site + '/icon-512.png' })
+    const tags = Object.entries({ 'og:site_name': 'CRATE - Self-hosted file storage', 'og:title': title, 'og:description': text, 'og:url': site + req.path, 'og:image': site + '/icon-512.png?v=2' })
       .map(([k, v]) => `<meta property="${k}" content="${esc(v)}">`).join('');
     const html = await fsp.readFile(path.join(__dirname, 'public', 'index.html'), 'utf8');
-    res.set('Cache-Control', 'no-cache').type('html').send(html.replace('<title>CrateDrop</title>', () => `${tags}<title>CrateDrop</title>`).replace('content="#262624"', 'content="#d97757"'));
+    res.set('Cache-Control', 'no-cache').type('html').send(html.replace('<title>CRATE</title>', () => `${tags}<title>CRATE</title>`).replace('content="#262624"', 'content="#d97757"'));
+  });
+  // Releases come from CHANGELOG.md, newest first. Lines about admins or IT are hidden from everyone else.
+  const releases = fs.readFileSync(path.join(__dirname, 'CHANGELOG.md'), 'utf8').split(/^## v/m).slice(1).map(block => {
+    const [head, ...lines] = block.split(/\r?\n/);
+    return { version: head.split(' ')[0], notes: lines.filter(l => l.startsWith('- ')).map(l => l.slice(2)) };
+  });
+  app.get('/api/whatsnew', (req, res) => {
+    const u = me(req), at = releases.findIndex(r => r.version === u.seen_version);
+    // Never seen one: people who have used the app before get the latest, brand new people get nothing.
+    const missed = at >= 0 ? releases.slice(0, at) : u.prev ? releases.slice(0, 1) : [];
+    if (!u.seen_version && !u.prev) run('UPDATE users SET seen_version=? WHERE id=?', releases[0].version, u.id);
+    const mine = r => ({ ...r, notes: u.staff ? r.notes : r.notes.filter(n => !/\bIT\b/.test(n) && !/\badmins?\b/i.test(n)) });
+    res.json({ announce: one("SELECT val FROM settings WHERE key='announce'")?.val || '', staff: !!u.staff, version: releases[0].version, releases: missed.map(mine).filter(r => r.notes.length) });
+  });
+  app.post('/api/whatsnew', (req, res) => { run('UPDATE users SET seen_version=? WHERE id=?', releases[0].version, me(req).id); res.json({ ok: true }); });
+  app.get('/api/changelog', (req, res) => { if (!me(req).staff) fail(403, 'Only admins can see the change log'); res.json(releases); });
+  app.get('/api/admin/changelog', admin, (req, res) => res.json(releases));
+  const setting = k => one('SELECT val FROM settings WHERE key=?', k)?.val || '';
+  app.get('/api/admin/tools', admin, (req, res) => res.json({ announce: setting('announce'), quota: Number(setting('default_quota') || 20), mail: !!mailer,
+    hours: Math.round(process.uptime() / 36e2), node: process.version, users: all("SELECT id,name FROM users WHERE status='active' ORDER BY name") }));
+  app.post('/api/admin/tools', admin, async (req, res) => {
+    const b = req.body, save = (k, v) => run('INSERT OR REPLACE INTO settings VALUES(?,?)', k, v);
+    if (b.announce !== undefined) save('announce', String(b.announce).trim().slice(0, 300));
+    if (b.quota > 0) save('default_quota', String(Number(b.quota)));
+    if (b.signout) run('DELETE FROM sessions WHERE uid=?', Number(b.signout));
+    if (b.testmail) {
+      if (!mailer) fail(400, 'Email is not set up');
+      await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to: cleanEmail(b.testmail), subject: 'CRATE test email', text: 'Email from CRATE is working.' });
+    }
+    res.json({ ok: true });
+  });
+  app.get('/api/admin/audit.csv', admin, (req, res) => {
+    const cell = v => '"' + String(v).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""') + '"';
+    res.attachment('crate-audit.csv').send(['When,Who,What,Where,Bytes', ...all("SELECT * FROM audit WHERE box<>'private' ORDER BY at DESC")
+      .map(x => [new Date(x.at).toISOString(), x.who, x.name, x.box, x.size].map(cell).join(','))].join('\r\n'));
   });
   app.get(['/admin', '/join/:id', '/f/:id', '/confirm/:id', '/reset/:id', '/delete/:id', '/r/:id'], (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 };
