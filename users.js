@@ -20,6 +20,25 @@ module.exports = (app, c) => {
   const port = Number(E.SMTP_PORT || 587);
   const mailer = E.SMTP_HOST && base && require('nodemailer').createTransport({ host: E.SMTP_HOST, port,
     secure: port === 465, requireTLS: true, auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
+  if (mailer) {
+    const plainSend = mailer.sendMail.bind(mailer), safe = s => String(s).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
+    const labels = { join: 'Accept invite', reset: 'Set new password', confirm: 'Confirm email', delete: 'Confirm deletion' };
+    mailer.sendMail = m => {
+      const logo = require('path').join(__dirname, 'public', 'icon-192.png'), hasLogo = require('fs').existsSync(logo);
+      const body = String(m.text || '').split(/\n+/).filter(Boolean).map(line => {
+        if (/^https?:\/\/\S+$/.test(line)) {
+          const label = labels[line.split('/').at(-2)] || 'Open CRATE';
+          return `<p style="margin:24px 0"><a href="${safe(line)}" style="background:#d97757;color:#1b1a18;font-weight:bold;text-decoration:none;padding:13px 28px;border-radius:99px;display:inline-block">${label}</a></p><p style="font-size:12px;color:#aaa69b;word-break:break-all">${safe(line)}</p>`;
+        }
+        if (/^\d{6}$/.test(line)) return `<p style="font-size:34px;letter-spacing:10px;font-weight:bold;color:#d97757;margin:20px 0">${line}</p>`;
+        return `<p style="margin:10px 0">${safe(line)}</p>`;
+      }).join('');
+      const html = `<div style="background:#1b1a18;padding:32px 12px;font-family:Segoe UI,Arial,sans-serif;color:#f0eee6"><table role="presentation" align="center" width="100%" style="max-width:480px;background:#262522;border:1px solid #45423c;border-radius:16px;border-collapse:separate"><tr><td style="padding:28px;text-align:center">
+${hasLogo ? '<img src="cid:cratelogo" width="72" height="72" alt="" style="border-radius:14px">' : ''}<div style="font-size:26px;font-weight:bold;letter-spacing:7px;color:#ead7b5;margin-top:10px">CRATE</div><div style="font-size:11px;letter-spacing:2px;color:#aaa69b">SELF-HOSTED FILE STORAGE</div>
+<h1 style="font-size:19px;margin:24px 0 8px;color:#f0eee6">${safe(String(m.subject || '').replace(/^CRATE:?\s*/, ''))}</h1>${body}</td></tr></table></div>`;
+      return plainSend({ ...m, html, attachments: hasLogo ? [{ filename: 'crate.png', path: logo, cid: 'cratelogo' }] : [] });
+    };
+  }
   try { db.exec('ALTER TABLE users ADD prefs TEXT'); } catch {}
   db.exec(`CREATE TABLE IF NOT EXISTS notes(box TEXT, name TEXT, note TEXT, PRIMARY KEY(box,name));
     CREATE TABLE IF NOT EXISTS audit(at INTEGER, uid INTEGER, who TEXT, name TEXT, box TEXT, size INTEGER)`);
@@ -573,10 +592,21 @@ module.exports = (app, c) => {
   // Link preview cards for Discord and other chat apps. They are fetched without signing in, so protected links reveal nothing.
   const esc = s => String(s).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
   const human = n => { let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]; };
-  app.get(['/f/:id', '/r/:id'], async (req, res) => {
+  app.get(['/', '/f/:id', '/r/:id', '/s/:id', '/join/:id', '/reset/:id', '/confirm/:id', '/delete/:id'], async (req, res) => {
     let title = 'CRATE', text = 'Self-hosted file storage';
     try {
-      if (req.path.startsWith('/r/')) {
+      const kind = req.path.split('/')[1];
+      const plain = { reset: ['🔑 Set a new password', 'A one-time link for your CRATE account.'], confirm: ['✉️ Confirm your email', 'A one-time link for your CRATE account.'],
+        delete: ['⚠️ Confirm account deletion', 'Only continue if you asked to delete your account.'], '': ['CRATE', 'Private file storage and sharing. Sign in to continue.'] }[kind];
+      if (plain) [title, text] = plain;
+      else if (kind === 'join') {
+        const i = one('SELECT u.name FROM invites i LEFT JOIN users u ON u.id=i.inviter WHERE i.hash=? AND i.expires>?', sha(req.params.id), Date.now());
+        title = i ? `📨 ${i.name ? i.name + ' invited you' : 'You are invited'} to join CRATE` : 'CRATE invite';
+        text = i ? 'Private file storage and sharing.\n➜ Open to create your account. Single use.' : 'This invite has been used or has expired.';
+      } else if (kind === 's') {
+        const s = one('SELECT title, pw FROM shares WHERE id=? AND (expires IS NULL OR expires>?)', req.params.id, Date.now());
+        if (s) { title = s.pw ? '🔒 Protected files' : '📁 ' + s.title; text = s.pw ? 'Open the link and enter the password.' : 'Files shared with you.\n⬇ Open to download'; }
+      } else if (kind === 'r') {
         const r = one('SELECT r.title, u.name FROM requests r JOIN users u ON u.id=r.uid WHERE r.id=? AND r.expires>?', req.params.id, Date.now());
         if (r) { title = r.title; text = `Send files to ${r.name}. Open the link to upload.`; }
       } else {

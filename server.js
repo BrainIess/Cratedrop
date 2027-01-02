@@ -42,7 +42,7 @@ app.use(['/api'], (req, res, next) => {
   if (!['GET', 'HEAD'].includes(req.method)) res.on('finish', () => { if (res.statusCode < 300) app.locals.nudge(); });
   next();
 });
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), { index: false })); // pages are served with preview cards
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const mac = s => crypto.createHmac('sha256', E.SESSION_SECRET).update(s).digest('base64url');

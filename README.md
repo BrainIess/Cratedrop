@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.svg" alt="CRATE" width="720"></p>
 
-# CRATE (v1.9.2)
+# CRATE (v1.9.3)
 
 Self-hosted file storage. Formerly CrateDrop: database, folder and Docker names are unchanged so upgrades keep your data.
 

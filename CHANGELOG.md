@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.9.3
+- Every CRATE link shows its own preview card, including invites.
+- All emails use the CRATE design.
+
 ## v1.9.2
 - The CRATE logo is now the home button.
 
