@@ -218,7 +218,8 @@ const EMOJI = '😀 😂 🤣 😊 😍 😘 😎 🤔 😅 😭 😡 😴 🤯 
 const isImage = n => /\.(png|jpe?g|gif|webp|bmp)$/i.test(n);
 async function chatView() {
   view = 'chat';
-  const root = h('div', { className: 'dc' });
+  const side = h('div', { className: 'dc-side' }), pane = h('div', { className: 'dc-pane' });
+  const root = h('div', { className: 'dc' }, side, pane);
   app.replaceChildren(root);
   let data, last = '', limit = 200, parts, newest = null;
   const face = (id, name, version, online) => h('span', { className: 'face' }, avatar(id, name, version), online ? h('span', { className: 'dot', title: 'Online' }) : '');
@@ -226,8 +227,8 @@ async function chatView() {
   function showList() {
     const seen = [...data.channels].sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0));
     const preview_ = m => !m ? 'No messages yet' : `${m.who}: ${m.text || (m.gif || m.url ? 'GIF' : '📎 ' + m.ref)}`;
-    root.replaceChildren(h('h2', { textContent: 'Messages' }),
-      ...seen.map(x => h('button', { className: 'line', onclick: () => open(x.id) },
+    side.replaceChildren(h('h2', { textContent: 'Messages' }),
+      ...seen.map(x => h('button', { className: 'line' + (x.id === chatOpen ? ' on' : ''), onclick: () => open(x.id) },
         x.person ? face(x.person, x.title, x.avatar, x.online) : h('span', { className: 'avatar hash', textContent: x.id.startsWith('it:') ? '?' : '#' }),
         h('span', { className: 'who' }, h('b', { textContent: x.title }), h('small', { textContent: preview_(x.last) })),
         h('small', { textContent: x.last ? ago(x.last.at) : '' }), x.unread ? h('span', { className: 'badge', textContent: x.unread }) : '')),
@@ -249,7 +250,8 @@ async function chatView() {
   async function load() {
     const channel = chatOpen;
     data = await api('/api/chat');
-    if (!channel) return chatOpen ? undefined : showList();
+    showList();
+    if (!channel) return;
     const got = await api('/api/chat/messages?limit=' + limit + '&channel=' + encodeURIComponent(channel));
     if (channel !== chatOpen || !parts) return;
     const here = data.channels.find(x => x.id === channel);
@@ -329,7 +331,8 @@ async function chatView() {
   }
   async function open(id) {
     chatOpen = id; last = ''; limit = 200; parts = null; newest = null;
-    if (!id) return load();
+    root.classList.toggle('open', !!id);
+    if (!id) { pane.replaceChildren(h('p', { className: 'empty', textContent: 'Pick a conversation.' })); return load(); }
     const it = id.startsWith('it:');
     const text = h('input', { placeholder: 'Message', maxLength: 1000, ariaLabel: 'Message' }), gif = h('input', { type: 'file', accept: 'image/gif', hidden: true });
     const tray = h('div', { className: 'tray', hidden: true });
@@ -357,7 +360,7 @@ async function chatView() {
     });
     const tool = (label, title, onclick) => h('button', { className: 'quiet tool', textContent: label, title, ariaLabel: title, onclick });
     parts = { title: h('span', { className: 'title' }), kept: h('small'), log: h('div', { className: 'log' }), progress: h('div') };
-    root.replaceChildren(h('div', { className: 'top' }, tool('←', 'Back to messages', () => open(null)), parts.title), parts.kept, parts.log, parts.progress, strip, tray,
+    pane.replaceChildren(h('div', { className: 'top' }, tool('←', 'Back to messages', () => open(null)), parts.title), parts.kept, parts.log, parts.progress, strip, tray,
       h('div', { className: 'composer' },
         it ? '' : tool('＋', 'Attach a file', toggle('file', () => [btn('Share from my files', safe(fromMyFiles)), btn('Attach files or images', async () => pickFiles())])),
         text, tool('GIF', 'Send a GIF', safe(async () => data.giphy ? giphyPicker(data.giphy, gif, async url => { try { await post('/api/chat/messages', { channel: chatOpen, url }); } catch (e) { play('error'); throw e; }
@@ -466,7 +469,7 @@ function searchAll(social, me) {
 function devicesSection() {
   const box = h('div', { className: 'card' });
   const end = id => async () => { await post('/api/sessions/end', { id }); id ? fill() : location.reload(); };
-  const fill = async () => box.replaceChildren(...(await api('/api/sessions')).map(x => row(x.agent.slice(0, 90), h('small', { textContent: `${x.ip}, ${ago(x.at)}${x.current ? ', this device' : ''}` }), !x.current && btn('Sign out', end(x.id)))),
+  const fill = async () => box.replaceChildren(...(await api('/api/sessions')).map(x => row(deviceName(x.agent), h('small', { textContent: `${x.ip}, ${ago(x.at)}${x.current ? ', this device' : ''}` }), !x.current && btn('Sign out', end(x.id)))),
     btn('Sign out everywhere', end()));
   fill().catch(() => {});
   return section('Signed-in devices', box);
@@ -525,3 +528,4 @@ async function requestPage(id) {
   app.replaceChildren(section(r.title, h('p', { textContent: `Send files to ${r.owner}. Up to ${size(r.left)} left.` }),
     dropzone(async files => { uploading++; for (const f of files) await upload(`/api/r/${id}/up`, f, list); uploading--; }), list));
 }
+const deviceName = ua => [(ua.match(/iPhone|iPad|Android|Windows|Mac|Linux/) || ['Unknown device'])[0], (ua.match(/Edg|OPR|Firefox|CriOS|Chrome|Safari/) || [''])[0].replace('Edg', 'Edge').replace('CriOS', 'Chrome')].filter(Boolean).join(' · ');

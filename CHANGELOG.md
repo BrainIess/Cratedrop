@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.1
+- The app fills the window on a computer, the search bar stays one line, and notes sit under the file name.
+
+## v2.0.0
+- New layout: sidebar, file table and details panel, two-pane chat, and a compact phone view with a bottom bar.
+- Buttons grey out while working, and invites show Sent.
+
 ## v1.9.3
 - Every CRATE link shows its own preview card, including invites.
 - All emails use the CRATE design.
