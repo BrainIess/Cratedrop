@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.9.2
+- The CRATE logo is now the home button.
+
+## v1.9.1
+- The CRATE lettering is now the same height as the icon.
+
 ## v1.9.0
 - CrateDrop is now CRATE, with a new icon and link preview.
 - Settings are organised into tabs, and the sign-in layout is fixed.

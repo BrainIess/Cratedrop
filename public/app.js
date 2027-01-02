@@ -437,7 +437,7 @@ addEventListener('appinstalled', () => { install.hidden = true; });
 const cog = h('button', { textContent: '⚙', title: 'Account settings', className: 'quiet', hidden: true });
 const mute = h('button', { className: 'quiet', textContent: muted ? 'Sound off' : 'Sound on', onclick: () => {
   muted = !muted; localStorage.setItem('cd_muted', muted ? '1' : '0'); mute.textContent = muted ? 'Sound off' : 'Sound on'; } });
-document.querySelector('header').append(h('a', { className: 'btn home', textContent: 'Home', href: kind === 'admin' ? '/admin' : '/' }), install, cog,
+document.querySelector('header').append(install, cog,
   h('a', { className: 'btn kofi', textContent: '☕ Support me on Ko-fi', href: 'https://ko-fi.com/P4T42DD7DL', target: '_blank', rel: 'noopener noreferrer' }));
 
 function settings(me) {
@@ -473,6 +473,10 @@ function settings(me) {
       btn('Delete account', async () => { if (confirm(ACCOUNT_DELETE_NOTICE)) { await post('/api/delete-account'); sent(); } })));
   tabbed('settings', [['Account', /email|Signed in|Profile|^Account/i], ['Display and sound', /Background|Sound/], ['Security', /two-factor|devices/i], ['Admin', /^Admin/], ['App', /Windows app/]], 'Help');
 }
+const brand = document.querySelector('.brand');
+if (kind === 'admin') brand.href = '/admin';
+// Signed in: switch to My files without reloading, so uploads in progress keep going.
+brand.onclick = e => { if (cog.hidden || kind === 'admin') return; e.preventDefault(); homeTab = 'files'; scrollTo(0, 0); home(); };
 versionTag(kind).catch(() => {});
 if (kind === 's') sharePage(id);
 else if (kind === 'f') linkPage(id);
